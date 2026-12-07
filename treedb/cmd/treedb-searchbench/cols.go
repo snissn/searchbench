@@ -90,15 +90,143 @@ type OTelRow struct {
 	LogAttributes      map[string]string `parquet:"LogAttributes"`
 }
 
-func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
+// compactRow is completely pointer-free (noscan in Go GC) so millions of rows
+// incur zero GC scanning overhead and ~5x less RAM than map-bearing OTelRow.
+type compactRow struct {
+	Timestamp      int64
+	BodyOff        uint64
+	ExtraOff       uint64
+	BodyLen        uint32
+	ExtraLen       uint32
+	ServiceID      uint16
+	SevTextID      uint16
+	ScopeID        uint16
+	SeverityNumber uint8
+}
+
+type splitBuffer struct {
+	rows       []compactRow
+	bodyArena  []byte
+	extraArena []byte
+	services   []string
+	svcMap     map[string]uint16
+	sevTexts   []string
+	sevMap     map[string]uint16
+	scopes     []string
+	scopeMap   map[string]uint16
+}
+
+func newSplitBuffer(capRows int) *splitBuffer {
+	return &splitBuffer{
+		rows:       make([]compactRow, 0, capRows),
+		bodyArena:  make([]byte, 0, capRows*96),
+		extraArena: make([]byte, 0, capRows*128),
+		svcMap:     make(map[string]uint16, 64),
+		sevMap:     make(map[string]uint16, 32),
+		scopeMap:   make(map[string]uint16, 256),
+	}
+}
+
+func (sb *splitBuffer) internSvc(s string) uint16 {
+	if id, ok := sb.svcMap[s]; ok {
+		return id
+	}
+	id := uint16(len(sb.services))
+	sb.services = append(sb.services, s)
+	sb.svcMap[s] = id
+	return id
+}
+
+func (sb *splitBuffer) internSev(s string) uint16 {
+	if id, ok := sb.sevMap[s]; ok {
+		return id
+	}
+	id := uint16(len(sb.sevTexts))
+	sb.sevTexts = append(sb.sevTexts, s)
+	sb.sevMap[s] = id
+	return id
+}
+
+func (sb *splitBuffer) internScope(s string) uint16 {
+	if id, ok := sb.scopeMap[s]; ok {
+		return id
+	}
+	id := uint16(len(sb.scopes))
+	sb.scopes = append(sb.scopes, s)
+	sb.scopeMap[s] = id
+	return id
+}
+
+func appendUvarintStr(dst []byte, s string) []byte {
+	var tmp [10]byte
+	k := binary.PutUvarint(tmp[:], uint64(len(s)))
+	dst = append(dst, tmp[:k]...)
+	return append(dst, s...)
+}
+
+func appendSortedMap(dst []byte, m map[string]string, keyBuf []string) ([]byte, []string) {
+	var tmp [10]byte
+	k := binary.PutUvarint(tmp[:], uint64(len(m)))
+	dst = append(dst, tmp[:k]...)
+	if len(m) == 0 {
+		return dst, keyBuf
+	}
+	keyBuf = keyBuf[:0]
+	for mk := range m {
+		keyBuf = append(keyBuf, mk)
+	}
+	sort.Strings(keyBuf)
+	for _, mk := range keyBuf {
+		dst = appendUvarintStr(dst, mk)
+		dst = appendUvarintStr(dst, m[mk])
+	}
+	return dst, keyBuf
+}
+
+func (sb *splitBuffer) addRow(r *OTelRow, keyBuf []string) []string {
+	bodyOff := uint64(len(sb.bodyArena))
+	sb.bodyArena = append(sb.bodyArena, r.Body...)
+	bodyLen := uint32(len(r.Body))
+
+	extraOff := uint64(len(sb.extraArena))
+	sb.extraArena = binary.LittleEndian.AppendUint64(sb.extraArena, uint64(r.TimestampTime))
+	sb.extraArena = appendUvarintStr(sb.extraArena, r.TraceId)
+	sb.extraArena = appendUvarintStr(sb.extraArena, r.SpanId)
+	sb.extraArena = append(sb.extraArena, r.TraceFlags)
+	sb.extraArena = appendUvarintStr(sb.extraArena, r.ResourceSchemaUrl)
+	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.ResourceAttributes, keyBuf)
+	sb.extraArena = appendUvarintStr(sb.extraArena, r.ScopeSchemaUrl)
+	sb.extraArena = appendUvarintStr(sb.extraArena, r.ScopeVersion)
+	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.ScopeAttributes, keyBuf)
+	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.LogAttributes, keyBuf)
+	extraLen := uint32(uint64(len(sb.extraArena)) - extraOff)
+
+	sb.rows = append(sb.rows, compactRow{
+		Timestamp:      r.Timestamp,
+		BodyOff:        bodyOff,
+		ExtraOff:       extraOff,
+		BodyLen:        bodyLen,
+		ExtraLen:       extraLen,
+		ServiceID:      sb.internSvc(r.ServiceName),
+		SevTextID:      sb.internSev(r.SeverityText),
+		ScopeID:        sb.internScope(r.ScopeName),
+		SeverityNumber: r.SeverityNumber,
+	})
+	return keyBuf
+}
+
+func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
+	rows := sb.rows
 	n := len(rows)
 	var cbuf bytes.Buffer
 	cbuf.WriteString(colsMagic)
 
 	footer := ColsFooter{
-		RowCount:      uint32(n),
-		FastBlockRows: fastBlockRows,
-		BodyBlockRows: bodyBlockRows,
+		RowCount:         uint32(n),
+		FastBlockRows:    fastBlockRows,
+		BodyBlockRows:    bodyBlockRows,
+		SeverityTextDict: sb.sevTexts,
+		ScopeNameDict:    sb.scopes,
 	}
 
 	if n == 0 {
@@ -115,13 +243,7 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 	minTs = rows[0].Timestamp
 	maxTs = rows[0].Timestamp
 
-	// Build service ranges (rows are already sorted by ServiceName ASC, Timestamp DESC).
-	sevDict := make(map[string]uint32, 32)
-	scopeDict := make(map[string]uint32, 256)
-	sevIDs := make([]uint32, n)
-	scopeIDs := make([]uint16, n)
-
-	curSvc := rows[0].ServiceName
+	curSvcID := rows[0].ServiceID
 	svcStart := uint32(0)
 	svcMinTs := rows[0].Timestamp
 	svcMaxTs := rows[0].Timestamp
@@ -134,16 +256,17 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		if r.Timestamp > maxTs {
 			maxTs = r.Timestamp
 		}
-		if r.ServiceName != curSvc {
+		if r.ServiceID != curSvcID {
+			name := sb.services[curSvcID]
 			footer.Services = append(footer.Services, ServiceRange{
-				Name:   curSvc,
+				Name:   name,
 				MinDoc: svcStart,
 				MaxDoc: uint32(i),
 				MinTs:  svcMinTs,
 				MaxTs:  svcMaxTs,
 			})
-			services = append(services, curSvc)
-			curSvc = r.ServiceName
+			services = append(services, name)
+			curSvcID = r.ServiceID
 			svcStart = uint32(i)
 			svcMinTs = r.Timestamp
 			svcMaxTs = r.Timestamp
@@ -155,34 +278,16 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 				svcMaxTs = r.Timestamp
 			}
 		}
-
-		sid, ok := sevDict[r.SeverityText]
-		if !ok {
-			sid = uint32(len(footer.SeverityTextDict))
-			sevDict[r.SeverityText] = sid
-			footer.SeverityTextDict = append(footer.SeverityTextDict, r.SeverityText)
-		}
-		sevIDs[i] = sid
-
-		scid, ok := scopeDict[r.ScopeName]
-		if !ok {
-			scid = uint32(len(footer.ScopeNameDict))
-			scopeDict[r.ScopeName] = scid
-			footer.ScopeNameDict = append(footer.ScopeNameDict, r.ScopeName)
-		}
-		if scid > 65535 {
-			return nil, nil, nil, 0, 0, fmt.Errorf("scope_name cardinality %d exceeds uint16", scid)
-		}
-		scopeIDs[i] = uint16(scid)
 	}
+	lastName := sb.services[curSvcID]
 	footer.Services = append(footer.Services, ServiceRange{
-		Name:   curSvc,
+		Name:   lastName,
 		MinDoc: svcStart,
 		MaxDoc: uint32(n),
 		MinTs:  svcMinTs,
 		MaxTs:  svcMaxTs,
 	})
-	services = append(services, curSvc)
+	services = append(services, lastName)
 	footer.MinTimestamp = minTs
 	footer.MaxTimestamp = maxTs
 	if len(footer.SeverityTextDict) <= 256 {
@@ -240,11 +345,11 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		scratch = scratch[:0]
 		if footer.SevTextWidth == 1 {
 			for i := start; i < end; i++ {
-				scratch = append(scratch, byte(sevIDs[i]))
+				scratch = append(scratch, byte(rows[i].SevTextID))
 			}
 		} else {
 			for i := start; i < end; i++ {
-				scratch = binary.LittleEndian.AppendUint16(scratch, uint16(sevIDs[i]))
+				scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].SevTextID)
 			}
 		}
 		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
@@ -283,7 +388,7 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		}
 		scratch = scratch[:0]
 		for i := start; i < end; i++ {
-			scratch = binary.LittleEndian.AppendUint16(scratch, scopeIDs[i])
+			scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].ScopeID)
 		}
 		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
@@ -303,10 +408,10 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		scratch = scratch[:0]
 		var tmp [10]byte
 		for i := start; i < end; i++ {
-			b := rows[i].Body
-			k := binary.PutUvarint(tmp[:], uint64(len(b)))
+			r := &rows[i]
+			k := binary.PutUvarint(tmp[:], uint64(r.BodyLen))
 			scratch = append(scratch, tmp[:k]...)
-			scratch = append(scratch, b...)
+			scratch = append(scratch, sb.bodyArena[r.BodyOff:r.BodyOff+uint64(r.BodyLen)]...)
 		}
 		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
@@ -331,30 +436,6 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		Blocks    []BlockRef `json:"blocks"`
 	}
 	ef := extraFooter{RowCount: uint32(n), BlockRows: extraBlkRows}
-	appendStr := func(dst []byte, s string) []byte {
-		var tmp [10]byte
-		k := binary.PutUvarint(tmp[:], uint64(len(s)))
-		dst = append(dst, tmp[:k]...)
-		return append(dst, s...)
-	}
-	appendMap := func(dst []byte, m map[string]string) []byte {
-		var tmp [10]byte
-		k := binary.PutUvarint(tmp[:], uint64(len(m)))
-		dst = append(dst, tmp[:k]...)
-		if len(m) == 0 {
-			return dst
-		}
-		keys := make([]string, 0, len(m))
-		for mk := range m {
-			keys = append(keys, mk)
-		}
-		sort.Strings(keys)
-		for _, mk := range keys {
-			dst = appendStr(dst, mk)
-			dst = appendStr(dst, m[mk])
-		}
-		return dst
-	}
 	for start := 0; start < n; start += extraBlkRows {
 		end := start + extraBlkRows
 		if end > n {
@@ -363,16 +444,7 @@ func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, ser
 		scratch = scratch[:0]
 		for i := start; i < end; i++ {
 			r := &rows[i]
-			scratch = binary.LittleEndian.AppendUint64(scratch, uint64(r.TimestampTime))
-			scratch = appendStr(scratch, r.TraceId)
-			scratch = appendStr(scratch, r.SpanId)
-			scratch = append(scratch, r.TraceFlags)
-			scratch = appendStr(scratch, r.ResourceSchemaUrl)
-			scratch = appendMap(scratch, r.ResourceAttributes)
-			scratch = appendStr(scratch, r.ScopeSchemaUrl)
-			scratch = appendStr(scratch, r.ScopeVersion)
-			scratch = appendMap(scratch, r.ScopeAttributes)
-			scratch = appendMap(scratch, r.LogAttributes)
+			scratch = append(scratch, sb.extraArena[r.ExtraOff:r.ExtraOff+uint64(r.ExtraLen)]...)
 		}
 		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
 		off := int64(ebuf.Len())
@@ -474,8 +546,6 @@ func (r *ColsReader) ServiceName(docID uint32) string {
 	return ""
 }
 
-// ColsQuerySession holds per-query decompressed blocks (discarded at query end
-// so cross-query data caching remains strictly disabled).
 type ColsQuerySession struct {
 	r            *ColsReader
 	tsBlocks     map[int][]int64

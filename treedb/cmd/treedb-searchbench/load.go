@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -19,10 +20,10 @@ import (
 )
 
 type LoadConfig struct {
-	InputDir   string
-	Splits     int
-	Workers    int
-	Storage    StorageConfig
+	InputDir string
+	Splits   int
+	Workers  int
+	Storage  StorageConfig
 }
 
 func runLoad(ctx context.Context, cfg LoadConfig) error {
@@ -76,6 +77,9 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
+		if workers > 4 {
+			workers = 4
+		}
 	}
 	if workers > numSplits {
 		workers = numSplits
@@ -91,10 +95,10 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 		len(files), totalRows, numSplits, targetPerSplit, workers)
 
 	type splitJob struct {
-		idx  int
-		rows []OTelRow
+		idx int
+		buf *splitBuffer
 	}
-	jobs := make(chan splitJob, workers)
+	jobs := make(chan splitJob)
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
@@ -121,9 +125,11 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 				hasErr := firstErr != nil
 				mu.Unlock()
 				if hasErr {
+					job.buf = nil
 					continue
 				}
-				desc, err := buildAndPublishSplit(ctx, backend, prefix, job.idx, job.rows)
+				desc, err := buildAndPublishSplit(ctx, backend, prefix, job.idx, job.buf)
+				job.buf = nil
 				if err != nil {
 					setErr(err)
 					continue
@@ -135,11 +141,12 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 		}()
 	}
 
-	// Stream parquet rows into split buffers and dispatch to workers.
+	// Stream parquet rows into pointer-free splitBuffer arenas and dispatch to workers.
 	splitIdx := 0
-	cur := make([]OTelRow, 0, targetPerSplit)
-	const readBatchSize = 8192
+	cur := newSplitBuffer(targetPerSplit)
+	const readBatchSize = 4096
 	readBuf := make([]OTelRow, readBatchSize)
+	keyBuf := make([]string, 0, 32)
 
 	for _, f := range files {
 		pf, err := os.Open(f)
@@ -153,11 +160,11 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 			clear(readBuf)
 			n, rerr := rdr.Read(readBuf)
 			for i := 0; i < n; i++ {
-				cur = append(cur, readBuf[i])
-				if len(cur) >= targetPerSplit && splitIdx < numSplits-1 {
-					jobs <- splitJob{idx: splitIdx, rows: cur}
+				keyBuf = cur.addRow(&readBuf[i], keyBuf)
+				if len(cur.rows) >= targetPerSplit && splitIdx < numSplits-1 {
+					jobs <- splitJob{idx: splitIdx, buf: cur}
 					splitIdx++
-					cur = make([]OTelRow, 0, targetPerSplit)
+					cur = newSplitBuffer(targetPerSplit)
 				}
 			}
 			if rerr == io.EOF {
@@ -174,8 +181,8 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 		_ = rdr.Close()
 		_ = pf.Close()
 	}
-	if len(cur) > 0 {
-		jobs <- splitJob{idx: splitIdx, rows: cur}
+	if len(cur.rows) > 0 {
+		jobs <- splitJob{idx: splitIdx, buf: cur}
 		splitIdx++
 	}
 	close(jobs)
@@ -201,7 +208,7 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 	return nil
 }
 
-func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePrefix string, idx int, rows []OTelRow) (objstore.SplitDescriptor, error) {
+func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePrefix string, idx int, sb *splitBuffer) (objstore.SplitDescriptor, error) {
 	t0 := time.Now()
 	splitID := fmt.Sprintf("split-%04d", idx)
 	splitPrefix := "splits/" + splitID
@@ -210,21 +217,43 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		fullSplitPrefix = strings.Trim(basePrefix, "/") + "/" + splitPrefix
 	}
 
+	// Precompute lexicographic rank of ServiceID for integer-only sorting.
+	svcOrder := make([]int, len(sb.services))
+	for i := range svcOrder {
+		svcOrder[i] = i
+	}
+	sort.Slice(svcOrder, func(i, j int) bool {
+		return sb.services[svcOrder[i]] < sb.services[svcOrder[j]]
+	})
+	svcRank := make([]uint16, len(sb.services))
+	for rank, id := range svcOrder {
+		svcRank[id] = uint16(rank)
+	}
+
+	rows := sb.rows
 	// Sort by (ServiceName ASC, Timestamp DESC).
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].ServiceName != rows[j].ServiceName {
-			return rows[i].ServiceName < rows[j].ServiceName
+		ri, rj := svcRank[rows[i].ServiceID], svcRank[rows[j].ServiceID]
+		if ri != rj {
+			return ri < rj
 		}
 		return rows[i].Timestamp > rows[j].Timestamp
 	})
 
-	// Build text_v3.tca on Body.
+	// Build text_v3.tca on Body (zero-copy unsafe.String slice into bodyArena).
 	tw := collections.NewTextV3Writer(collections.TextV3WriterOptions{
 		Analyzer:       collections.TextAnalyzerSplitByNonAlpha,
 		StorePositions: true,
 	})
+	bodyArena := sb.bodyArena
 	for i := range rows {
-		if err := tw.AddDocument(uint32(i), rows[i].Body); err != nil {
+		r := &rows[i]
+		var bodyStr string
+		if r.BodyLen > 0 {
+			b := bodyArena[r.BodyOff : r.BodyOff+uint64(r.BodyLen)]
+			bodyStr = unsafe.String(unsafe.SliceData(b), len(b))
+		}
+		if err := tw.AddDocument(uint32(i), bodyStr); err != nil {
 			return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 AddDocument(%d): %w", splitID, i, err)
 		}
 	}
@@ -233,9 +262,10 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 WriteTo: %w", splitID, err)
 	}
 	textBytes := textBuf.Bytes()
+	tw = nil
 
 	// Build cols.tca and extra.tca.
-	colsBytes, extraBytes, services, minTs, maxTs, err := writeColsAndExtra(rows)
+	colsBytes, extraBytes, services, minTs, maxTs, err := writeColsAndExtra(sb)
 	if err != nil {
 		return objstore.SplitDescriptor{}, fmt.Errorf("%s writeColsAndExtra: %w", splitID, err)
 	}
