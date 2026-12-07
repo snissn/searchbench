@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${TREEDB_PORT:=7380}"
+curl -fsS "http://127.0.0.1:${TREEDB_PORT}/info" | jq -ce '{count: .splits_count, unit: "splits"}'

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${TREEDB_PORT:=7380}"
+: "${TREEDB_DATA_DIR:=${PWD}/treedb-data}"
+: "${TREEDB_BIN:=${PWD}/bin/treedb-searchbench}"
+: "${SEARCHBENCH_DATA_DIR:?SEARCHBENCH_DATA_DIR must be set}"
+
+if [[ -z "${TREEDB_S3_BUCKET:-}" ]]; then
+    rm -rf "${TREEDB_DATA_DIR:?}/splits" "${TREEDB_DATA_DIR:?}/splitset.json"
+    mkdir -p "$TREEDB_DATA_DIR"
+fi
+
+"$TREEDB_BIN" load \
+    --input-dir "$SEARCHBENCH_DATA_DIR" \
+    --data-dir "$TREEDB_DATA_DIR"
+
+if ./check >/dev/null 2>&1; then
+    curl -fsS -X POST "http://127.0.0.1:${TREEDB_PORT}/reload" >/dev/null
+fi

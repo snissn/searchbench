@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${TREEDB_PID_FILE:=${PWD}/.treedb.pid}"
+if [[ ! -f "$TREEDB_PID_FILE" ]]; then
+    exit 0
+fi
+pid=$(cat "$TREEDB_PID_FILE" || true)
+if [[ -n "$pid" && -r "/proc/${pid}/stat" ]]; then
+    clk=$(getconf CLK_TCK)
+    awk -v clk="$clk" '{printf "%.6f\n", ($14 + $15) / clk}' "/proc/${pid}/stat"
+fi

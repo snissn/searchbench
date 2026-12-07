@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${TREEDB_PORT:=7380}"
+: "${TREEDB_DATA_DIR:=${PWD}/treedb-data}"
+: "${TREEDB_BIN:=${PWD}/bin/treedb-searchbench}"
+: "${TREEDB_PID_FILE:=${PWD}/.treedb.pid}"
+: "${TREEDB_LOG_FILE:=${PWD}/.treedb.log}"
+
+if ./check >/dev/null 2>&1; then
+    exit 0
+fi
+
+mkdir -p "$TREEDB_DATA_DIR"
+nohup "$TREEDB_BIN" serve \
+    --listen "127.0.0.1:${TREEDB_PORT}" \
+    --data-dir "$TREEDB_DATA_DIR" \
+    >"$TREEDB_LOG_FILE" 2>&1 &
+echo $! > "$TREEDB_PID_FILE"

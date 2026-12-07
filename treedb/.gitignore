@@ -1,0 +1,5 @@
+bin/
+treedb-data/
+results/
+.treedb.pid
+.treedb.log

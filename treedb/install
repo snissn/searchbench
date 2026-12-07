@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${TREEDB_DATA_DIR:=${PWD}/treedb-data}"
+: "${TREEDB_BIN:=${PWD}/bin/treedb-searchbench}"
+
+if [[ -x /home/mikers/.gvm/gos/go1.26.3/bin/go ]]; then
+    export GOROOT=/home/mikers/.gvm/gos/go1.26.3
+    export PATH="$GOROOT/bin:$PATH"
+fi
+
+mkdir -p "$(dirname "$TREEDB_BIN")" "$TREEDB_DATA_DIR"
+go build -o "$TREEDB_BIN" ./cmd/treedb-searchbench
+echo "Built $TREEDB_BIN"

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${TREEDB_PORT:=7380}"
+
+q=$(cat)
+if [[ "$q" == UNSUPPORTED:* ]]; then
+    echo "${q#UNSUPPORTED: }" >&2
+    exit 3
+fi
+
+hdr_file=$(mktemp)
+trap 'rm -f "$hdr_file"' EXIT
+
+resp=$(curl -sS -D "$hdr_file" -w '\n%{http_code}\n%{time_total}' \
+    -X POST "http://127.0.0.1:${TREEDB_PORT}/query?format=text" \
+    -H 'Content-Type: application/json' \
+    --data-binary "$q")
+
+rt=$(printf '%s\n' "$resp" | tail -n1)
+code=$(printf '%s\n' "$resp" | tail -n2 | head -n1)
+body=$(printf '%s\n' "$resp" | sed '$d' | sed '$d')
+
+if [[ "$code" != "200" ]]; then
+    printf 'HTTP %s: %s\n' "$code" "$body" >&2
+    exit 1
+fi
+
+if [[ -n "${SEARCHBENCH_TREEDB_METRICS_LOG:-}" ]]; then
+    rc=$(awk 'tolower($1)=="x-treedb-range-calls:"{gsub(/\r/,"",$2); print $2}' "$hdr_file")
+    ob=$(awk 'tolower($1)=="x-treedb-origin-bytes:"{gsub(/\r/,"",$2); print $2}' "$hdr_file")
+    printf '{"query_sha1":"%s","time":%s,"range_calls":%d,"origin_bytes":%d}\n' \
+        "$(printf '%s' "$q" | sha1sum | cut -c1-12)" "$rt" "${rc:-0}" "${ob:-0}" >> "$SEARCHBENCH_TREEDB_METRICS_LOG"
+fi
+
+if [[ -n "$body" ]]; then
+    printf '%s\n' "$body"
+fi
+printf '%s\n' "$rt" >&2

@@ -1,0 +1,686 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"sort"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const (
+	colsMagic     = "TDBCOL01"
+	extraMagic    = "TDBEXT01"
+	fastBlockRows = 65536
+	bodyBlockRows = 512
+	extraBlkRows  = 4096
+)
+
+var (
+	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+	sharedZEnc  *zstd.Encoder
+	sharedZDec  *zstd.Decoder
+)
+
+func init() {
+	var err error
+	sharedZEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		panic(err)
+	}
+	sharedZDec, err = zstd.NewReader(nil)
+	if err != nil {
+		panic(err)
+	}
+}
+
+type ServiceRange struct {
+	Name   string `json:"name"`
+	MinDoc uint32 `json:"min_doc"`
+	MaxDoc uint32 `json:"max_doc"`
+	MinTs  int64  `json:"min_ts"`
+	MaxTs  int64  `json:"max_ts"`
+}
+
+type BlockRef struct {
+	Offset int64 `json:"offset"`
+	Length int32 `json:"length"`
+	MinTs  int64 `json:"min_ts,omitempty"`
+	MaxTs  int64 `json:"max_ts,omitempty"`
+}
+
+type ColsFooter struct {
+	RowCount         uint32         `json:"row_count"`
+	MinTimestamp     int64          `json:"min_timestamp"`
+	MaxTimestamp     int64          `json:"max_timestamp"`
+	FastBlockRows    uint32         `json:"fast_block_rows"`
+	BodyBlockRows    uint32         `json:"body_block_rows"`
+	SevTextWidth     uint8          `json:"sev_text_width"` // 1 = uint8, 2 = uint16
+	Services         []ServiceRange `json:"services"`
+	SeverityTextDict []string       `json:"severity_text_dict"`
+	ScopeNameDict    []string       `json:"scope_name_dict"`
+	TsBlocks         []BlockRef     `json:"ts_blocks"`
+	SevTextBlocks    []BlockRef     `json:"sev_text_blocks"`
+	SevNumBlocks     []BlockRef     `json:"sev_num_blocks"`
+	ScopeBlocks      []BlockRef     `json:"scope_blocks"`
+	BodyBlocks       []BlockRef     `json:"body_blocks"`
+}
+
+type OTelRow struct {
+	Timestamp          int64             `parquet:"Timestamp"`
+	TimestampTime      int64             `parquet:"TimestampTime"`
+	TraceId            string            `parquet:"TraceId"`
+	SpanId             string            `parquet:"SpanId"`
+	TraceFlags         uint8             `parquet:"TraceFlags"`
+	SeverityText       string            `parquet:"SeverityText"`
+	SeverityNumber     uint8             `parquet:"SeverityNumber"`
+	ServiceName        string            `parquet:"ServiceName"`
+	Body               string            `parquet:"Body"`
+	ResourceSchemaUrl  string            `parquet:"ResourceSchemaUrl"`
+	ResourceAttributes map[string]string `parquet:"ResourceAttributes"`
+	ScopeSchemaUrl     string            `parquet:"ScopeSchemaUrl"`
+	ScopeName          string            `parquet:"ScopeName"`
+	ScopeVersion       string            `parquet:"ScopeVersion"`
+	ScopeAttributes    map[string]string `parquet:"ScopeAttributes"`
+	LogAttributes      map[string]string `parquet:"LogAttributes"`
+}
+
+func writeColsAndExtra(rows []OTelRow) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
+	n := len(rows)
+	var cbuf bytes.Buffer
+	cbuf.WriteString(colsMagic)
+
+	footer := ColsFooter{
+		RowCount:      uint32(n),
+		FastBlockRows: fastBlockRows,
+		BodyBlockRows: bodyBlockRows,
+	}
+
+	if n == 0 {
+		colsBytes, err = finishAsset(&cbuf, colsMagic, &footer)
+		if err != nil {
+			return nil, nil, nil, 0, 0, err
+		}
+		var ebuf bytes.Buffer
+		ebuf.WriteString(extraMagic)
+		extraBytes, err = finishAsset(&ebuf, extraMagic, &struct{ RowCount uint32 }{0})
+		return colsBytes, extraBytes, nil, 0, 0, err
+	}
+
+	minTs = rows[0].Timestamp
+	maxTs = rows[0].Timestamp
+
+	// Build service ranges (rows are already sorted by ServiceName ASC, Timestamp DESC).
+	sevDict := make(map[string]uint32, 32)
+	scopeDict := make(map[string]uint32, 256)
+	sevIDs := make([]uint32, n)
+	scopeIDs := make([]uint16, n)
+
+	curSvc := rows[0].ServiceName
+	svcStart := uint32(0)
+	svcMinTs := rows[0].Timestamp
+	svcMaxTs := rows[0].Timestamp
+
+	for i := 0; i < n; i++ {
+		r := &rows[i]
+		if r.Timestamp < minTs {
+			minTs = r.Timestamp
+		}
+		if r.Timestamp > maxTs {
+			maxTs = r.Timestamp
+		}
+		if r.ServiceName != curSvc {
+			footer.Services = append(footer.Services, ServiceRange{
+				Name:   curSvc,
+				MinDoc: svcStart,
+				MaxDoc: uint32(i),
+				MinTs:  svcMinTs,
+				MaxTs:  svcMaxTs,
+			})
+			services = append(services, curSvc)
+			curSvc = r.ServiceName
+			svcStart = uint32(i)
+			svcMinTs = r.Timestamp
+			svcMaxTs = r.Timestamp
+		} else {
+			if r.Timestamp < svcMinTs {
+				svcMinTs = r.Timestamp
+			}
+			if r.Timestamp > svcMaxTs {
+				svcMaxTs = r.Timestamp
+			}
+		}
+
+		sid, ok := sevDict[r.SeverityText]
+		if !ok {
+			sid = uint32(len(footer.SeverityTextDict))
+			sevDict[r.SeverityText] = sid
+			footer.SeverityTextDict = append(footer.SeverityTextDict, r.SeverityText)
+		}
+		sevIDs[i] = sid
+
+		scid, ok := scopeDict[r.ScopeName]
+		if !ok {
+			scid = uint32(len(footer.ScopeNameDict))
+			scopeDict[r.ScopeName] = scid
+			footer.ScopeNameDict = append(footer.ScopeNameDict, r.ScopeName)
+		}
+		if scid > 65535 {
+			return nil, nil, nil, 0, 0, fmt.Errorf("scope_name cardinality %d exceeds uint16", scid)
+		}
+		scopeIDs[i] = uint16(scid)
+	}
+	footer.Services = append(footer.Services, ServiceRange{
+		Name:   curSvc,
+		MinDoc: svcStart,
+		MaxDoc: uint32(n),
+		MinTs:  svcMinTs,
+		MaxTs:  svcMaxTs,
+	})
+	services = append(services, curSvc)
+	footer.MinTimestamp = minTs
+	footer.MaxTimestamp = maxTs
+	if len(footer.SeverityTextDict) <= 256 {
+		footer.SevTextWidth = 1
+	} else {
+		footer.SevTextWidth = 2
+	}
+
+	var scratch []byte
+	var comp []byte
+
+	// 1. Timestamp blocks (delta zig-zag varint + ZSTD).
+	for start := 0; start < n; start += fastBlockRows {
+		end := start + fastBlockRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		bMin := rows[start].Timestamp
+		bMax := rows[start].Timestamp
+		var tmp [10]byte
+		binary.LittleEndian.PutUint64(tmp[:8], uint64(rows[start].Timestamp))
+		scratch = append(scratch, tmp[:8]...)
+		prev := rows[start].Timestamp
+		for i := start + 1; i < end; i++ {
+			ts := rows[i].Timestamp
+			if ts < bMin {
+				bMin = ts
+			}
+			if ts > bMax {
+				bMax = ts
+			}
+			delta := ts - prev
+			prev = ts
+			k := binary.PutVarint(tmp[:], delta)
+			scratch = append(scratch, tmp[:k]...)
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(cbuf.Len())
+		cbuf.Write(comp)
+		footer.TsBlocks = append(footer.TsBlocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+			MinTs:  bMin,
+			MaxTs:  bMax,
+		})
+	}
+
+	// 2. SeverityText dictID blocks.
+	for start := 0; start < n; start += fastBlockRows {
+		end := start + fastBlockRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		if footer.SevTextWidth == 1 {
+			for i := start; i < end; i++ {
+				scratch = append(scratch, byte(sevIDs[i]))
+			}
+		} else {
+			for i := start; i < end; i++ {
+				scratch = binary.LittleEndian.AppendUint16(scratch, uint16(sevIDs[i]))
+			}
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(cbuf.Len())
+		cbuf.Write(comp)
+		footer.SevTextBlocks = append(footer.SevTextBlocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+		})
+	}
+
+	// 3. SeverityNumber blocks.
+	for start := 0; start < n; start += fastBlockRows {
+		end := start + fastBlockRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		for i := start; i < end; i++ {
+			scratch = append(scratch, rows[i].SeverityNumber)
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(cbuf.Len())
+		cbuf.Write(comp)
+		footer.SevNumBlocks = append(footer.SevNumBlocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+		})
+	}
+
+	// 4. ScopeName dictID blocks.
+	for start := 0; start < n; start += fastBlockRows {
+		end := start + fastBlockRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		for i := start; i < end; i++ {
+			scratch = binary.LittleEndian.AppendUint16(scratch, scopeIDs[i])
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(cbuf.Len())
+		cbuf.Write(comp)
+		footer.ScopeBlocks = append(footer.ScopeBlocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+		})
+	}
+
+	// 5. Body blocks (512 rows each, length-prefixed UTF-8 + ZSTD).
+	for start := 0; start < n; start += bodyBlockRows {
+		end := start + bodyBlockRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		var tmp [10]byte
+		for i := start; i < end; i++ {
+			b := rows[i].Body
+			k := binary.PutUvarint(tmp[:], uint64(len(b)))
+			scratch = append(scratch, tmp[:k]...)
+			scratch = append(scratch, b...)
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(cbuf.Len())
+		cbuf.Write(comp)
+		footer.BodyBlocks = append(footer.BodyBlocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+		})
+	}
+
+	colsBytes, err = finishAsset(&cbuf, colsMagic, &footer)
+	if err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+
+	// 6. Lossless extra.tca storing all remaining OTel columns.
+	var ebuf bytes.Buffer
+	ebuf.WriteString(extraMagic)
+	type extraFooter struct {
+		RowCount  uint32     `json:"row_count"`
+		BlockRows uint32     `json:"block_rows"`
+		Blocks    []BlockRef `json:"blocks"`
+	}
+	ef := extraFooter{RowCount: uint32(n), BlockRows: extraBlkRows}
+	appendStr := func(dst []byte, s string) []byte {
+		var tmp [10]byte
+		k := binary.PutUvarint(tmp[:], uint64(len(s)))
+		dst = append(dst, tmp[:k]...)
+		return append(dst, s...)
+	}
+	appendMap := func(dst []byte, m map[string]string) []byte {
+		var tmp [10]byte
+		k := binary.PutUvarint(tmp[:], uint64(len(m)))
+		dst = append(dst, tmp[:k]...)
+		if len(m) == 0 {
+			return dst
+		}
+		keys := make([]string, 0, len(m))
+		for mk := range m {
+			keys = append(keys, mk)
+		}
+		sort.Strings(keys)
+		for _, mk := range keys {
+			dst = appendStr(dst, mk)
+			dst = appendStr(dst, m[mk])
+		}
+		return dst
+	}
+	for start := 0; start < n; start += extraBlkRows {
+		end := start + extraBlkRows
+		if end > n {
+			end = n
+		}
+		scratch = scratch[:0]
+		for i := start; i < end; i++ {
+			r := &rows[i]
+			scratch = binary.LittleEndian.AppendUint64(scratch, uint64(r.TimestampTime))
+			scratch = appendStr(scratch, r.TraceId)
+			scratch = appendStr(scratch, r.SpanId)
+			scratch = append(scratch, r.TraceFlags)
+			scratch = appendStr(scratch, r.ResourceSchemaUrl)
+			scratch = appendMap(scratch, r.ResourceAttributes)
+			scratch = appendStr(scratch, r.ScopeSchemaUrl)
+			scratch = appendStr(scratch, r.ScopeVersion)
+			scratch = appendMap(scratch, r.ScopeAttributes)
+			scratch = appendMap(scratch, r.LogAttributes)
+		}
+		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		off := int64(ebuf.Len())
+		ebuf.Write(comp)
+		ef.Blocks = append(ef.Blocks, BlockRef{
+			Offset: off,
+			Length: int32(len(comp)),
+		})
+	}
+	extraBytes, err = finishAsset(&ebuf, extraMagic, &ef)
+	if err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+	return colsBytes, extraBytes, services, minTs, maxTs, nil
+}
+
+func finishAsset(buf *bytes.Buffer, magic string, footer any) ([]byte, error) {
+	raw, err := json.Marshal(footer)
+	if err != nil {
+		return nil, err
+	}
+	comp := sharedZEnc.EncodeAll(raw, nil)
+	off := uint64(buf.Len())
+	buf.Write(comp)
+	checksum := crc32.Checksum(comp, crc32cTable)
+	var trailer [24]byte
+	binary.LittleEndian.PutUint64(trailer[0:8], off)
+	binary.LittleEndian.PutUint32(trailer[8:12], uint32(len(comp)))
+	binary.LittleEndian.PutUint32(trailer[12:16], checksum)
+	copy(trailer[16:24], magic)
+	buf.Write(trailer[:])
+	return buf.Bytes(), nil
+}
+
+type ColsReader struct {
+	ra         io.ReaderAt
+	size       int64
+	Footer     ColsFooter
+	serviceMap map[string]ServiceRange
+}
+
+func OpenColsReader(ra io.ReaderAt, size int64) (*ColsReader, error) {
+	if size < 32 {
+		return nil, fmt.Errorf("cols.tca too small: %d", size)
+	}
+	var trailer [24]byte
+	if _, err := ra.ReadAt(trailer[:], size-24); err != nil {
+		return nil, fmt.Errorf("read cols.tca trailer: %w", err)
+	}
+	if string(trailer[16:24]) != colsMagic {
+		return nil, fmt.Errorf("invalid cols.tca magic %q", string(trailer[16:24]))
+	}
+	footOff := int64(binary.LittleEndian.Uint64(trailer[0:8]))
+	footLen := int64(binary.LittleEndian.Uint32(trailer[8:12]))
+	wantCRC := binary.LittleEndian.Uint32(trailer[12:16])
+	if footOff < 8 || footLen <= 0 || footOff+footLen != size-24 {
+		return nil, fmt.Errorf("invalid cols.tca footer bounds off=%d len=%d size=%d", footOff, footLen, size)
+	}
+	comp := make([]byte, footLen)
+	if _, err := ra.ReadAt(comp, footOff); err != nil {
+		return nil, fmt.Errorf("read cols.tca footer: %w", err)
+	}
+	if got := crc32.Checksum(comp, crc32cTable); got != wantCRC {
+		return nil, fmt.Errorf("cols.tca footer crc mismatch: got %x want %x", got, wantCRC)
+	}
+	raw, err := sharedZDec.DecodeAll(comp, nil)
+	if err != nil {
+		return nil, fmt.Errorf("decompress cols.tca footer: %w", err)
+	}
+	var f ColsFooter
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("unmarshal cols.tca footer: %w", err)
+	}
+	smap := make(map[string]ServiceRange, len(f.Services))
+	for _, sr := range f.Services {
+		smap[sr.Name] = sr
+	}
+	return &ColsReader{
+		ra:         ra,
+		size:       size,
+		Footer:     f,
+		serviceMap: smap,
+	}, nil
+}
+
+func (r *ColsReader) ServiceRange(name string) (ServiceRange, bool) {
+	sr, ok := r.serviceMap[name]
+	return sr, ok
+}
+
+func (r *ColsReader) ServiceName(docID uint32) string {
+	svcs := r.Footer.Services
+	idx := sort.Search(len(svcs), func(i int) bool {
+		return svcs[i].MaxDoc > docID
+	})
+	if idx < len(svcs) && docID >= svcs[idx].MinDoc && docID < svcs[idx].MaxDoc {
+		return svcs[idx].Name
+	}
+	return ""
+}
+
+// ColsQuerySession holds per-query decompressed blocks (discarded at query end
+// so cross-query data caching remains strictly disabled).
+type ColsQuerySession struct {
+	r            *ColsReader
+	tsBlocks     map[int][]int64
+	sevTxtBlocks map[int][]uint32
+	sevNumBlocks map[int][]uint8
+	scopeBlocks  map[int][]uint16
+	bodyBlocks   map[int][]string
+	err          error
+}
+
+func (r *ColsReader) NewQuerySession() *ColsQuerySession {
+	return &ColsQuerySession{r: r}
+}
+
+func (s *ColsQuerySession) Err() error { return s.err }
+
+func (s *ColsQuerySession) readBlock(ref BlockRef) ([]byte, error) {
+	comp := make([]byte, ref.Length)
+	if _, err := s.r.ra.ReadAt(comp, ref.Offset); err != nil {
+		return nil, err
+	}
+	return sharedZDec.DecodeAll(comp, nil)
+}
+
+func (s *ColsQuerySession) blockRowCount(blkIdx int, blkSize uint32) int {
+	start := uint32(blkIdx) * blkSize
+	if start >= s.r.Footer.RowCount {
+		return 0
+	}
+	rem := s.r.Footer.RowCount - start
+	if rem > blkSize {
+		return int(blkSize)
+	}
+	return int(rem)
+}
+
+func (s *ColsQuerySession) Timestamp(docID uint32) (int64, bool) {
+	if s.err != nil {
+		return 0, false
+	}
+	blkSize := s.r.Footer.FastBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.tsBlocks == nil {
+		s.tsBlocks = make(map[int][]int64, 4)
+	}
+	arr, ok := s.tsBlocks[blkIdx]
+	if !ok {
+		if blkIdx >= len(s.r.Footer.TsBlocks) {
+			s.err = fmt.Errorf("ts block %d out of range", blkIdx)
+			return 0, false
+		}
+		raw, err := s.readBlock(s.r.Footer.TsBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return 0, false
+		}
+		cnt := s.blockRowCount(blkIdx, blkSize)
+		arr = make([]int64, cnt)
+		if cnt > 0 {
+			if len(raw) < 8 {
+				s.err = errors.New("corrupt ts block")
+				return 0, false
+			}
+			prev := int64(binary.LittleEndian.Uint64(raw[:8]))
+			arr[0] = prev
+			pos := 8
+			for i := 1; i < cnt; i++ {
+				d, n := binary.Varint(raw[pos:])
+				if n <= 0 {
+					s.err = errors.New("corrupt ts varint")
+					return 0, false
+				}
+				pos += n
+				prev += d
+				arr[i] = prev
+			}
+		}
+		s.tsBlocks[blkIdx] = arr
+	}
+	if off >= len(arr) {
+		return 0, false
+	}
+	return arr[off], true
+}
+
+func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
+	if s.err != nil {
+		return 0, false
+	}
+	blkSize := s.r.Footer.FastBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.sevTxtBlocks == nil {
+		s.sevTxtBlocks = make(map[int][]uint32, 4)
+	}
+	arr, ok := s.sevTxtBlocks[blkIdx]
+	if !ok {
+		raw, err := s.readBlock(s.r.Footer.SevTextBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return 0, false
+		}
+		cnt := s.blockRowCount(blkIdx, blkSize)
+		arr = make([]uint32, cnt)
+		if s.r.Footer.SevTextWidth == 1 {
+			for i := 0; i < cnt; i++ {
+				arr[i] = uint32(raw[i])
+			}
+		} else {
+			for i := 0; i < cnt; i++ {
+				arr[i] = uint32(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
+			}
+		}
+		s.sevTxtBlocks[blkIdx] = arr
+	}
+	return arr[off], true
+}
+
+func (s *ColsQuerySession) SeverityNumber(docID uint32) (uint8, bool) {
+	if s.err != nil {
+		return 0, false
+	}
+	blkSize := s.r.Footer.FastBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.sevNumBlocks == nil {
+		s.sevNumBlocks = make(map[int][]uint8, 4)
+	}
+	arr, ok := s.sevNumBlocks[blkIdx]
+	if !ok {
+		raw, err := s.readBlock(s.r.Footer.SevNumBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return 0, false
+		}
+		s.sevNumBlocks[blkIdx] = raw
+		arr = raw
+	}
+	return arr[off], true
+}
+
+func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
+	if s.err != nil {
+		return 0, false
+	}
+	blkSize := s.r.Footer.FastBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.scopeBlocks == nil {
+		s.scopeBlocks = make(map[int][]uint16, 4)
+	}
+	arr, ok := s.scopeBlocks[blkIdx]
+	if !ok {
+		raw, err := s.readBlock(s.r.Footer.ScopeBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return 0, false
+		}
+		cnt := s.blockRowCount(blkIdx, blkSize)
+		arr = make([]uint16, cnt)
+		for i := 0; i < cnt; i++ {
+			arr[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
+		}
+		s.scopeBlocks[blkIdx] = arr
+	}
+	return uint32(arr[off]), true
+}
+
+func (s *ColsQuerySession) Body(docID uint32) (string, error) {
+	if s.err != nil {
+		return "", s.err
+	}
+	blkSize := s.r.Footer.BodyBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.bodyBlocks == nil {
+		s.bodyBlocks = make(map[int][]string, 4)
+	}
+	arr, ok := s.bodyBlocks[blkIdx]
+	if !ok {
+		raw, err := s.readBlock(s.r.Footer.BodyBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return "", err
+		}
+		cnt := s.blockRowCount(blkIdx, blkSize)
+		arr = make([]string, cnt)
+		pos := 0
+		for i := 0; i < cnt; i++ {
+			l, n := binary.Uvarint(raw[pos:])
+			if n <= 0 {
+				s.err = errors.New("corrupt body varint")
+				return "", s.err
+			}
+			pos += n
+			end := pos + int(l)
+			if end > len(raw) {
+				s.err = errors.New("corrupt body length")
+				return "", s.err
+			}
+			arr[i] = string(raw[pos:end])
+			pos = end
+		}
+		s.bodyBlocks[blkIdx] = arr
+	}
+	return arr[off], nil
+}
