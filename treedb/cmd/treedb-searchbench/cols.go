@@ -547,13 +547,17 @@ func (r *ColsReader) ServiceName(docID uint32) string {
 }
 
 type ColsQuerySession struct {
-	r            *ColsReader
-	tsBlocks     map[int][]int64
-	sevTxtBlocks map[int][]uint32
-	sevNumBlocks map[int][]uint8
-	scopeBlocks  map[int][]uint16
-	bodyBlocks   map[int][]string
-	err          error
+	r              *ColsReader
+	tsBlocks       map[int][]int64
+	sevTxtBlocks   map[int][]uint32
+	sevNumBlocks   map[int][]uint8
+	scopeBlocks    map[int][]uint16
+	bodyBlocks     map[int][]string
+	tsPrefetch     *colPrefetchBuf
+	sevTxtPrefetch *colPrefetchBuf
+	sevNumPrefetch *colPrefetchBuf
+	scopePrefetch  *colPrefetchBuf
+	err            error
 }
 
 func (r *ColsReader) NewQuerySession() *ColsQuerySession {
@@ -568,6 +572,13 @@ func (s *ColsQuerySession) readBlock(ref BlockRef) ([]byte, error) {
 		return nil, err
 	}
 	return sharedZDec.DecodeAll(comp, nil)
+}
+
+func (s *ColsQuerySession) readBlockPrefetched(p *colPrefetchBuf, blkIdx int, ref BlockRef) ([]byte, error) {
+	if comp, ok := p.slice(blkIdx, ref); ok {
+		return sharedZDec.DecodeAll(comp, nil)
+	}
+	return s.readBlock(ref)
 }
 
 func (s *ColsQuerySession) blockRowCount(blkIdx int, blkSize uint32) int {
@@ -598,7 +609,7 @@ func (s *ColsQuerySession) Timestamp(docID uint32) (int64, bool) {
 			s.err = fmt.Errorf("ts block %d out of range", blkIdx)
 			return 0, false
 		}
-		raw, err := s.readBlock(s.r.Footer.TsBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.tsPrefetch, blkIdx, s.r.Footer.TsBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -644,7 +655,7 @@ func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
 	}
 	arr, ok := s.sevTxtBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlock(s.r.Footer.SevTextBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.sevTxtPrefetch, blkIdx, s.r.Footer.SevTextBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -677,7 +688,7 @@ func (s *ColsQuerySession) SeverityNumber(docID uint32) (uint8, bool) {
 	}
 	arr, ok := s.sevNumBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlock(s.r.Footer.SevNumBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.sevNumPrefetch, blkIdx, s.r.Footer.SevNumBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -700,7 +711,7 @@ func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
 	}
 	arr, ok := s.scopeBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlock(s.r.Footer.ScopeBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.scopePrefetch, blkIdx, s.r.Footer.ScopeBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false

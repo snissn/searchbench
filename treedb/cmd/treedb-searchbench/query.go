@@ -373,6 +373,9 @@ func (s *Server) execGroupBy(
 		if len(q.GroupBy) == 1 {
 			switch q.GroupBy[0] {
 			case "SeverityText":
+				if err := sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+					return err
+				}
 				dict := sp.cols.Footer.SeverityTextDict
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
 					return sess.SeverityTextID(docID)
@@ -393,6 +396,9 @@ func (s *Server) execGroupBy(
 				return nil
 
 			case "ScopeName":
+				if err := sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+					return err
+				}
 				dict := sp.cols.Footer.ScopeNameDict
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
 					return sess.ScopeNameID(docID)
@@ -413,6 +419,9 @@ func (s *Server) execGroupBy(
 				return nil
 
 			case "minute":
+				if err := sess.PrefetchTimestamp(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+					return err
+				}
 				m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
 					ts, ok := sess.Timestamp(docID)
 					if !ok {
@@ -438,6 +447,12 @@ func (s *Server) execGroupBy(
 		}
 
 		if len(q.GroupBy) == 2 && q.GroupBy[0] == "SeverityText" && q.GroupBy[1] == "ScopeName" {
+			if err := sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+				return err
+			}
+			if err := sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+				return err
+			}
 			sevDict := sp.cols.Footer.SeverityTextDict
 			scopeDict := sp.cols.Footer.ScopeNameDict
 			m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
