@@ -9,6 +9,52 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 )
 
+const (
+	maxPoolFlatU8Cap  = 32 << 20 // 32 MiB
+	maxPoolFlatU16Cap = 16 << 20 // 32 MiB
+)
+
+var (
+	flatU8Pool  sync.Pool
+	flatU16Pool sync.Pool
+)
+
+func getFlatU8(minCap int) []uint8 {
+	if v := flatU8Pool.Get(); v != nil {
+		p := v.(*[]uint8)
+		if cap(*p) >= minCap {
+			return (*p)[:0]
+		}
+	}
+	return make([]uint8, 0, minCap)
+}
+
+func putFlatU8(b []uint8) {
+	if cap(b) == 0 || cap(b) > maxPoolFlatU8Cap {
+		return
+	}
+	b = b[:0]
+	flatU8Pool.Put(&b)
+}
+
+func getFlatU16(minCap int) []uint16 {
+	if v := flatU16Pool.Get(); v != nil {
+		p := v.(*[]uint16)
+		if cap(*p) >= minCap {
+			return (*p)[:0]
+		}
+	}
+	return make([]uint16, 0, minCap)
+}
+
+func putFlatU16(b []uint16) {
+	if cap(b) == 0 || cap(b) > maxPoolFlatU16Cap {
+		return
+	}
+	b = b[:0]
+	flatU16Pool.Put(&b)
+}
+
 type colPrefetchSpan struct {
 	baseOff  int64
 	firstBlk int
@@ -106,9 +152,9 @@ func prefetchBlocks(r *ColsReader, blocks []BlockRef, blkSize uint32, minDoc, ma
 }
 
 // prefetchDictColumnFlat fetches the contiguous block span for a dict-encoded
-// column in 1 bulk Range GET and immediately decodes it into a single flat
+// column in 1 bulk Range GET and immediately decodes it into a pooled flat
 // []uint8 (width==1) or []uint16 (width==2) slice covering [baseDoc..endDoc).
-func prefetchDictColumnFlat(r *ColsReader, blocks []BlockRef, blkSize uint32, width uint8, minDoc, maxDoc uint32, hasMaxDoc bool) (baseDoc uint32, flat8 []uint8, flat16 []uint16, err error) {
+func prefetchDictColumnFlat(r *ColsReader, blocks []BlockRef, blkSize uint32, width uint8, codec uint8, minDoc, maxDoc uint32, hasMaxDoc bool) (baseDoc uint32, flat8 []uint8, flat16 []uint16, err error) {
 	p, err := prefetchBlocks(r, blocks, blkSize, minDoc, maxDoc, hasMaxDoc)
 	if err != nil || p == nil || len(p.spans) == 0 {
 		return 0, nil, nil, err
@@ -125,32 +171,37 @@ func prefetchDictColumnFlat(r *ColsReader, blocks []BlockRef, blkSize uint32, wi
 	totalRows := int(endDoc - baseDoc)
 
 	if width == 1 {
-		flat8 = make([]uint8, 0, totalRows)
+		flat8 = getFlatU8(totalRows)
 		for blkIdx := sp.firstBlk; blkIdx <= sp.lastBlk; blkIdx++ {
 			comp, ok := p.slice(blkIdx, blocks[blkIdx])
 			if !ok {
+				putFlatU8(flat8)
 				return 0, nil, nil, fmt.Errorf("missing prefetched dict block %d", blkIdx)
 			}
-			flat8, err = sharedZDec.DecodeAll(comp, flat8)
+			flat8, err = appendDecodedBlock(codec, flat8, comp)
 			if err != nil {
+				putFlatU8(flat8)
 				return 0, nil, nil, fmt.Errorf("decode dict block %d: %w", blkIdx, err)
 			}
 		}
 		if len(flat8) < totalRows {
+			putFlatU8(flat8)
 			return 0, nil, nil, fmt.Errorf("corrupt dict column: decoded %d rows, want %d", len(flat8), totalRows)
 		}
 		return baseDoc, flat8, nil, nil
 	}
 
-	flat16 = make([]uint16, 0, totalRows)
+	flat16 = getFlatU16(totalRows)
 	var raw []byte
 	for blkIdx := sp.firstBlk; blkIdx <= sp.lastBlk; blkIdx++ {
 		comp, ok := p.slice(blkIdx, blocks[blkIdx])
 		if !ok {
+			putFlatU16(flat16)
 			return 0, nil, nil, fmt.Errorf("missing prefetched dict block %d", blkIdx)
 		}
-		raw, err = sharedZDec.DecodeAll(comp, raw[:0])
+		raw, err = decodeBlock(codec, comp, raw)
 		if err != nil {
+			putFlatU16(flat16)
 			return 0, nil, nil, fmt.Errorf("decode dict block %d: %w", blkIdx, err)
 		}
 		cnt := len(raw) / 2
@@ -159,6 +210,7 @@ func prefetchDictColumnFlat(r *ColsReader, blocks []BlockRef, blkSize uint32, wi
 		}
 	}
 	if len(flat16) < totalRows {
+		putFlatU16(flat16)
 		return 0, nil, nil, fmt.Errorf("corrupt dict16 column: decoded %d rows, want %d", len(flat16), totalRows)
 	}
 	return baseDoc, nil, flat16, nil
@@ -308,58 +360,62 @@ func (s *ColsQuerySession) PrefetchTimestamp(minDoc, maxDoc uint32, hasMaxDoc bo
 	return nil
 }
 
-// PrefetchTimestampForSlices prefetches the Timestamp blocks needed for
-// sorted-slice top-K evaluation. When the contiguous block span is <= 4 MiB,
-// it issues 1 bulk Range GET; otherwise it coalesces and fetches the tail
-// block of each slice in parallel without downloading unrelated interior blocks.
-func (s *ColsQuerySession) PrefetchTimestampForSlices(slices []collections.TextV3SortedSlice) error {
-	blocks := s.r.Footer.TsBlocks
-	if len(blocks) == 0 || len(slices) == 0 || s.r.Footer.RowCount == 0 {
+const maxSliceBulkPrefetchBytes = 2 << 20 // 2 MiB hybrid threshold per slice
+
+// collectSlicePrefetchBlocks selects blocks to prefetch for each sorted slice
+// (newest rows at MinDoc in Timestamp DESC order):
+//   - If the slice's contiguous block span is <= maxSliceBulkBytes, all
+//     overlapping blocks [headBlk..lastBlk] are included so selective queries
+//     (like Q69) coalesce into 1 Range GET with zero lazy fallback.
+//   - Otherwise, only the first 2 overlapping blocks (headBlk, headBlk+1) are
+//     prefetched to cap origin bytes on huge 1B+ S3 splits.
+func collectSlicePrefetchBlocks(rowCount, blkSize uint32, blocks []BlockRef, slices []collections.TextV3SortedSlice, maxSliceBulkBytes int64) []int {
+	numBlocks := len(blocks)
+	if blkSize == 0 || numBlocks == 0 || rowCount == 0 || len(slices) == 0 {
 		return nil
 	}
-	blkSize := s.r.Footer.FastBlockRows
-	minDoc := slices[0].MinDoc
-	maxDoc := slices[0].MaxDoc
-	for _, sl := range slices[1:] {
-		if sl.MinDoc < minDoc {
-			minDoc = sl.MinDoc
-		}
-		if sl.MaxDoc > maxDoc {
-			maxDoc = sl.MaxDoc
-		}
-	}
-	if maxDoc <= minDoc {
-		return nil
-	}
-	firstBlk := int(minDoc / blkSize)
-	lastDoc := maxDoc - 1
-	if lastDoc >= s.r.Footer.RowCount {
-		lastDoc = s.r.Footer.RowCount - 1
-	}
-	lastBlk := int(lastDoc / blkSize)
-	if firstBlk >= len(blocks) {
-		return nil
-	}
-	if lastBlk >= len(blocks) {
-		lastBlk = len(blocks) - 1
-	}
-	const maxBulkTsBytes = 4 << 20
-	totalLen := blocks[lastBlk].Offset + int64(blocks[lastBlk].Length) - blocks[firstBlk].Offset
-	if totalLen > 0 && totalLen <= maxBulkTsBytes {
-		return s.PrefetchTimestamp(minDoc, maxDoc, true)
-	}
-	tailBlks := make([]int, 0, len(slices))
+	blks := make([]int, 0, len(slices)*2)
 	for _, sl := range slices {
-		if sl.MaxDoc <= sl.MinDoc {
+		if sl.MaxDoc <= sl.MinDoc || sl.MinDoc >= rowCount {
 			continue
 		}
-		td := sl.MaxDoc - 1
-		if td >= s.r.Footer.RowCount {
-			td = s.r.Footer.RowCount - 1
+		lastDoc := sl.MaxDoc - 1
+		if lastDoc >= rowCount {
+			lastDoc = rowCount - 1
 		}
-		tailBlks = append(tailBlks, int(td/blkSize))
+		headBlk := int(sl.MinDoc / blkSize)
+		lastBlk := int(lastDoc / blkSize)
+		if headBlk >= numBlocks {
+			continue
+		}
+		if lastBlk >= numBlocks {
+			lastBlk = numBlocks - 1
+		}
+		spanBytes := blocks[lastBlk].Offset + int64(blocks[lastBlk].Length) - blocks[headBlk].Offset
+		if spanBytes > 0 && spanBytes <= maxSliceBulkBytes {
+			for b := headBlk; b <= lastBlk; b++ {
+				blks = append(blks, b)
+			}
+		} else {
+			blks = append(blks, headBlk)
+			if headBlk+1 <= lastBlk {
+				blks = append(blks, headBlk+1)
+			}
+		}
 	}
-	p, err := prefetchSelectedBlocks(s.r, blocks, tailBlks, 160<<10)
+	return blks
+}
+
+// PrefetchTimestampForSlices uses a 2 MiB per-slice hybrid threshold: slices
+// with <= 2 MiB of overlapping TsBlocks are bulk-coalesced, while larger
+// slices prefetch only the first 2 head blocks with lazy fallback.
+func (s *ColsQuerySession) PrefetchTimestampForSlices(slices []collections.TextV3SortedSlice) error {
+	blocks := s.r.Footer.TsBlocks
+	blks := collectSlicePrefetchBlocks(s.r.Footer.RowCount, s.r.Footer.FastBlockRows, blocks, slices, maxSliceBulkPrefetchBytes)
+	if len(blks) == 0 {
+		return nil
+	}
+	p, err := prefetchSelectedBlocks(s.r, blocks, blks, 64<<10)
 	if err != nil {
 		return err
 	}
@@ -367,7 +423,26 @@ func (s *ColsQuerySession) PrefetchTimestampForSlices(slices []collections.TextV
 	return nil
 }
 
+// PrefetchSeverityNumberForSlices uses the same 2 MiB per-slice hybrid
+// threshold for SeverityNumber blocks.
+func (s *ColsQuerySession) PrefetchSeverityNumberForSlices(slices []collections.TextV3SortedSlice) error {
+	blocks := s.r.Footer.SevNumBlocks
+	blks := collectSlicePrefetchBlocks(s.r.Footer.RowCount, s.r.Footer.FastBlockRows, blocks, slices, maxSliceBulkPrefetchBytes)
+	if len(blks) == 0 {
+		return nil
+	}
+	p, err := prefetchSelectedBlocks(s.r, blocks, blks, 32<<10)
+	if err != nil {
+		return err
+	}
+	s.sevNumPrefetch = p
+	return nil
+}
+
 func (s *ColsQuerySession) PrefetchMinute(minDoc, maxDoc uint32, hasMaxDoc bool) error {
+	if len(s.r.Footer.MinuteRuns) > 0 {
+		return nil
+	}
 	if len(s.r.Footer.MinuteBlocks) == 0 {
 		return s.PrefetchTimestamp(minDoc, maxDoc, hasMaxDoc)
 	}
@@ -381,11 +456,17 @@ func (s *ColsQuerySession) PrefetchMinute(minDoc, maxDoc uint32, hasMaxDoc bool)
 
 func (s *ColsQuerySession) PrefetchSeverityText(minDoc, maxDoc uint32, hasMaxDoc bool) error {
 	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
-		s.r, s.r.Footer.SevTextBlocks, s.r.dictBlockRows(), s.r.Footer.SevTextWidth,
+		s.r, s.r.Footer.SevTextBlocks, s.r.dictBlockRows(), s.r.Footer.SevTextWidth, s.r.Footer.SevTextCodec,
 		minDoc, maxDoc, hasMaxDoc,
 	)
 	if err != nil {
 		return err
+	}
+	if s.sevTxtFlatU8 != nil {
+		putFlatU8(s.sevTxtFlatU8)
+	}
+	if s.sevTxtFlatU16 != nil {
+		putFlatU16(s.sevTxtFlatU16)
 	}
 	s.sevTxtFlatBase = baseDoc
 	s.sevTxtFlatU8 = flat8
@@ -404,11 +485,17 @@ func (s *ColsQuerySession) PrefetchSeverityNumber(minDoc, maxDoc uint32, hasMaxD
 
 func (s *ColsQuerySession) PrefetchScopeName(minDoc, maxDoc uint32, hasMaxDoc bool) error {
 	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
-		s.r, s.r.Footer.ScopeBlocks, s.r.dictBlockRows(), s.r.scopeWidth(),
+		s.r, s.r.Footer.ScopeBlocks, s.r.dictBlockRows(), s.r.scopeWidth(), s.r.Footer.ScopeCodec,
 		minDoc, maxDoc, hasMaxDoc,
 	)
 	if err != nil {
 		return err
+	}
+	if s.scopeFlatU8 != nil {
+		putFlatU8(s.scopeFlatU8)
+	}
+	if s.scopeFlatU16 != nil {
+		putFlatU16(s.scopeFlatU16)
 	}
 	s.scopeFlatBase = baseDoc
 	s.scopeFlatU8 = flat8

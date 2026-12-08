@@ -4,8 +4,9 @@ go 1.26.0
 
 require (
 	github.com/klauspost/compress v1.20.5
+	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de
 	github.com/parquet-go/parquet-go v0.33.0
-	github.com/snissn/gomap v0.6.2-0.20261208083022-0b517ef37b32
+	github.com/snissn/gomap v0.6.2-0.20261208115818-d66a418a640f
 )
 
 require (
@@ -15,7 +16,6 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
-	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
 	github.com/pierrec/lz4/v4 v4.1.33 // indirect

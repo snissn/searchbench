@@ -248,3 +248,210 @@ func TestWideDictWidth16RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
+	// Build a multi-service, multi-minute split spanning > 2 fast blocks (150k rows
+	// would be slow, so we test MinuteRuns + MinLZ + pool directly with realistic
+	// multi-minute data and test TsBlocks tightening with synthetic blocks).
+	sb := newSplitBuffer(1000)
+	baseTs := int64(1758585600_000000000) // exact minute boundary
+	var keyBuf []string
+	// Service A: minutes 0, 1, 2 (sorted DESC as load.go does)
+	for m := int64(2); m >= 0; m-- {
+		for j := 0; j < 100; j++ {
+			r := OTelRow{
+				Timestamp:      baseTs + m*60_000_000_000 + int64(99-j)*1_000_000,
+				ServiceName:    "svc-a",
+				SeverityText:   fmt.Sprintf("sev-%d", j%5),
+				SeverityNumber: uint8(1 + (j % 20)),
+				ScopeName:      fmt.Sprintf("scope-%d", j%7),
+				Body:           fmt.Sprintf("msg %d %d", m, j),
+			}
+			keyBuf = sb.addRow(&r, keyBuf)
+		}
+	}
+	// Service B: minutes 3, 1 (sorted DESC)
+	for _, m := range []int64{3, 1} {
+		for j := 0; j < 80; j++ {
+			r := OTelRow{
+				Timestamp:      baseTs + m*60_000_000_000 + int64(79-j)*1_000_000,
+				ServiceName:    "svc-b",
+				SeverityText:   fmt.Sprintf("sev-%d", j%5),
+				SeverityNumber: uint8(1 + (j % 20)),
+				ScopeName:      fmt.Sprintf("scope-%d", j%7),
+				Body:           fmt.Sprintf("msg-b %d %d", m, j),
+			}
+			keyBuf = sb.addRow(&r, keyBuf)
+		}
+	}
+
+	colsBytes, _, _, _, _, err := writeColsAndExtra(sb)
+	if err != nil {
+		t.Fatalf("writeColsAndExtra: %v", err)
+	}
+	cr, err := OpenColsReader(bytes.NewReader(colsBytes), int64(len(colsBytes)))
+	if err != nil {
+		t.Fatalf("OpenColsReader: %v", err)
+	}
+
+	// Verify MinLZ codec flags and ZSTD for Body.
+	if cr.Footer.TsCodec != codecMinLZ || cr.Footer.SevTextCodec != codecMinLZ ||
+		cr.Footer.SevNumCodec != codecMinLZ || cr.Footer.ScopeCodec != codecMinLZ {
+		t.Fatalf("expected MinLZ for fast columns, got ts=%d sevTxt=%d sevNum=%d scope=%d",
+			cr.Footer.TsCodec, cr.Footer.SevTextCodec, cr.Footer.SevNumCodec, cr.Footer.ScopeCodec)
+	}
+	if cr.Footer.BodyCodec != codecZSTD {
+		t.Fatalf("expected ZSTD for Body, got %d", cr.Footer.BodyCodec)
+	}
+
+	// Verify MinuteRuns RLE (5 runs: svc-a min 2,1,0 + svc-b min 3,1) and no MinuteBlocks.
+	if len(cr.Footer.MinuteBlocks) != 0 {
+		t.Fatalf("expected no MinuteBlocks for new splits, got %d", len(cr.Footer.MinuteBlocks))
+	}
+	if len(cr.Footer.MinuteRuns) != 5 {
+		t.Fatalf("MinuteRuns len=%d want 5: %+v", len(cr.Footer.MinuteRuns), cr.Footer.MinuteRuns)
+	}
+
+	// Verify monotonic forward + non-monotonic backward MinuteBucket lookups.
+	sess := cr.NewQuerySession()
+	defer sess.Close()
+	if err := sess.PrefetchMinute(0, cr.Footer.RowCount, true); err != nil {
+		t.Fatalf("PrefetchMinute: %v", err)
+	}
+	for i := uint32(0); i < cr.Footer.RowCount; i++ {
+		gotMin, ok := sess.MinuteBucket(i)
+		if !ok {
+			t.Fatalf("MinuteBucket(%d) failed: %v", i, sess.Err())
+		}
+		ts, ok := sess.Timestamp(i)
+		if !ok {
+			t.Fatalf("Timestamp(%d) failed: %v", i, sess.Err())
+		}
+		wantMin := uint32(tsToMinute(ts))
+		if gotMin != wantMin {
+			t.Fatalf("doc %d MinuteBucket=%d want %d", i, gotMin, wantMin)
+		}
+	}
+	// Backward seek test
+	for i := int(cr.Footer.RowCount) - 1; i >= 0; i -= 17 {
+		docID := uint32(i)
+		gotMin, ok := sess.MinuteBucket(docID)
+		ts, _ := sess.Timestamp(docID)
+		if !ok || gotMin != uint32(tsToMinute(ts)) {
+			t.Fatalf("backward seek doc %d MinuteBucket=%d want %d", docID, gotMin, tsToMinute(ts))
+		}
+	}
+
+	// Verify sync.Pool lifecycle under concurrent sessions (-race).
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 10; iter++ {
+				s := cr.NewQuerySession()
+				if err := s.PrefetchSeverityText(0, cr.Footer.RowCount, true); err != nil {
+					t.Errorf("PrefetchSeverityText: %v", err)
+					s.Close()
+					return
+				}
+				if err := s.PrefetchScopeName(0, cr.Footer.RowCount, true); err != nil {
+					t.Errorf("PrefetchScopeName: %v", err)
+					s.Close()
+					return
+				}
+				for doc := uint32(0); doc < cr.Footer.RowCount; doc++ {
+					if _, ok := s.SeverityTextID(doc); !ok {
+						t.Errorf("SeverityTextID(%d) failed", doc)
+						s.Close()
+						return
+					}
+					if _, ok := s.ScopeNameID(doc); !ok {
+						t.Errorf("ScopeNameID(%d) failed", doc)
+						s.Close()
+						return
+					}
+				}
+				s.Close()
+				if s.sevTxtFlatU8 != nil || s.scopeFlatU8 != nil {
+					t.Errorf("Close did not clear flat slices")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestTsBlocksTighteningAndHeadBlocksPrefetch(t *testing.T) {
+	// Synthetic ColsReader with 1 service spanning 5 TsBlocks of 1000 rows each
+	// sorted by Timestamp DESC:
+	//   blk 0 [0..1000):    ts [5000..4001]
+	//   blk 1 [1000..2000): ts [4000..3001]
+	//   blk 2 [2000..3000): ts [3000..2001]
+	//   blk 3 [3000..4000): ts [2000..1001]
+	//   blk 4 [4000..5000): ts [1000..1]
+	sr := ServiceRange{
+		Name:   "frontend",
+		MinDoc: 0,
+		MaxDoc: 5000,
+		MinTs:  1,
+		MaxTs:  5000,
+	}
+	cr := &ColsReader{
+		Footer: ColsFooter{
+			RowCount:      5000,
+			MinTimestamp:  1,
+			MaxTimestamp:  5000,
+			FastBlockRows: 1000,
+			Services:      []ServiceRange{sr},
+			TsBlocks: []BlockRef{
+				{Offset: 0, Length: 100, MinTs: 4001, MaxTs: 5000},
+				{Offset: 100, Length: 100, MinTs: 3001, MaxTs: 4000},
+				{Offset: 200, Length: 100, MinTs: 2001, MaxTs: 3000},
+				{Offset: 300, Length: 100, MinTs: 1001, MaxTs: 2000},
+				{Offset: 400, Length: 100, MinTs: 1, MaxTs: 1000},
+			},
+		},
+		serviceMap: map[string]ServiceRange{"frontend": sr},
+	}
+
+	// Query window [1500, 3500] overlaps only blks 1, 2, 3 -> [1000, 4000), MaxScore = min(3500, 4000) = 3500.
+	slices := buildRecentSlices(cr, "", true, 1500, true, 3500)
+	if len(slices) != 1 {
+		t.Fatalf("slices len=%d want 1", len(slices))
+	}
+	if slices[0].MinDoc != 1000 || slices[0].MaxDoc != 4000 {
+		t.Fatalf("tightened range=[%d,%d) want [1000,4000)", slices[0].MinDoc, slices[0].MaxDoc)
+	}
+	if slices[0].MaxScore != 3500 {
+		t.Fatalf("MaxScore=%d want 3500", slices[0].MaxScore)
+	}
+
+	// Query window [1500, 2900] without maxTs above blk 2: overlaps blks 2, 3 -> [2000, 4000), MaxScore = 2900.
+	// Query window with only maxTs=2500: overlaps blks 2, 3, 4 -> [2000, 5000), MaxScore = 2500.
+	slices2 := buildRecentSlices(cr, "frontend", false, 0, true, 2500)
+	if len(slices2) != 1 || slices2[0].MinDoc != 2000 || slices2[0].MaxDoc != 5000 || slices2[0].MaxScore != 2500 {
+		t.Fatalf("slices2=%+v want [2000,5000) MaxScore=2500", slices2)
+	}
+
+	// tsBlockMatch classification for [1500, 3500]:
+	// blk 0 -> -1, blk 1 -> 0 (straddles 3500), blk 2 -> +1 (fully inside), blk 3 -> 0 (straddles 1500), blk 4 -> -1.
+	wantMatch := []int{-1, 0, 1, 0, -1}
+	for b, want := range wantMatch {
+		if got := cr.tsBlockMatch(b, true, 1500, true, 3500); got != want {
+			t.Fatalf("tsBlockMatch(blk=%d)=%d want %d", b, got, want)
+		}
+	}
+
+	// collectSlicePrefetchBlocks: span of blks [1..3] is 300 bytes <= 2 MiB -> all 3 blocks [1, 2, 3].
+	bulk := collectSlicePrefetchBlocks(5000, 1000, cr.Footer.TsBlocks, slices, maxSliceBulkPrefetchBytes)
+	if !reflect.DeepEqual(bulk, []int{1, 2, 3}) {
+		t.Fatalf("hybrid bulk blocks = %v want [1 2 3]", bulk)
+	}
+	// When span > threshold (e.g. threshold=200 bytes < 300 bytes), cap to first 2 head blocks [1, 2].
+	head := collectSlicePrefetchBlocks(5000, 1000, cr.Footer.TsBlocks, slices, 200)
+	if !reflect.DeepEqual(head, []int{1, 2}) {
+		t.Fatalf("hybrid capped head blocks = %v want [1 2]", head)
+	}
+}

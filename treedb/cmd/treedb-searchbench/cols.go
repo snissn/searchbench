@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/minio/minlz"
 )
 
 const (
@@ -18,6 +19,9 @@ const (
 	fastBlockRows = 65536
 	dictBlockRows = 524288
 	bodyBlockRows = 512
+
+	codecZSTD  uint8 = 0
+	codecMinLZ uint8 = 1
 )
 
 var (
@@ -43,6 +47,27 @@ func init() {
 	}
 }
 
+func encodeBlock(codec uint8, raw, dst []byte, minlzLevel int) ([]byte, error) {
+	if codec == codecMinLZ {
+		return minlz.Encode(dst[:cap(dst)], raw, minlzLevel)
+	}
+	return sharedZBetterEnc.EncodeAll(raw, dst[:0]), nil
+}
+
+func decodeBlock(codec uint8, comp, dst []byte) ([]byte, error) {
+	if codec == codecMinLZ {
+		return minlz.AppendDecoded(dst[:0], comp)
+	}
+	return sharedZDec.DecodeAll(comp, dst[:0])
+}
+
+func appendDecodedBlock(codec uint8, dst, comp []byte) ([]byte, error) {
+	if codec == codecMinLZ {
+		return minlz.AppendDecoded(dst, comp)
+	}
+	return sharedZDec.DecodeAll(comp, dst)
+}
+
 type ServiceRange struct {
 	Name   string `json:"name"`
 	MinDoc uint32 `json:"min_doc"`
@@ -58,6 +83,11 @@ type BlockRef struct {
 	MaxTs  int64 `json:"max_ts,omitempty"`
 }
 
+type MinuteRun struct {
+	MinOffset uint16 `json:"m"`
+	EndDoc    uint32 `json:"e"`
+}
+
 type ColsFooter struct {
 	RowCount         uint32         `json:"row_count"`
 	MinTimestamp     int64          `json:"min_timestamp"`
@@ -67,10 +97,17 @@ type ColsFooter struct {
 	BodyBlockRows    uint32         `json:"body_block_rows"`
 	SevTextWidth     uint8          `json:"sev_text_width"`          // 1 = uint8, 2 = uint16
 	ScopeWidth       uint8          `json:"scope_width,omitempty"`   // 1 = uint8, 2 = uint16 (0 => 2)
+	TsCodec          uint8          `json:"ts_codec,omitempty"`      // 0 = ZSTD, 1 = MinLZ
+	MinuteCodec      uint8          `json:"minute_codec,omitempty"`  // 0 = ZSTD, 1 = MinLZ
+	SevTextCodec     uint8          `json:"sev_text_codec,omitempty"`
+	SevNumCodec      uint8          `json:"sev_num_codec,omitempty"`
+	ScopeCodec       uint8          `json:"scope_codec,omitempty"`
+	BodyCodec        uint8          `json:"body_codec,omitempty"`
 	Services         []ServiceRange `json:"services"`
 	SeverityTextDict []string       `json:"severity_text_dict"`
 	ScopeNameDict    []string       `json:"scope_name_dict"`
 	BaseMinute       int64          `json:"base_minute,omitempty"`
+	MinuteRuns       []MinuteRun    `json:"minute_runs,omitempty"`
 	TsBlocks         []BlockRef     `json:"ts_blocks"`
 	MinuteBlocks     []BlockRef     `json:"minute_blocks,omitempty"`
 	SevTextBlocks    []BlockRef     `json:"sev_text_blocks"`
@@ -371,7 +408,13 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 	var scratch []byte
 	var comp []byte
 
-	// 1. Timestamp blocks (delta zig-zag varint + ZSTD SpeedBetterCompression).
+	footer.TsCodec = codecMinLZ
+	footer.SevTextCodec = codecMinLZ
+	footer.SevNumCodec = codecMinLZ
+	footer.ScopeCodec = codecMinLZ
+	footer.BodyCodec = codecZSTD
+
+	// 1. Timestamp blocks (delta zig-zag varint + MinLZ LevelBalancedSIMD).
 	for start := 0; start < n; start += fastBlockRows {
 		end := start + fastBlockRows
 		if end > n {
@@ -397,7 +440,10 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			k := binary.PutVarint(tmp[:], delta)
 			scratch = append(scratch, tmp[:k]...)
 		}
-		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
+		comp, err = encodeBlock(footer.TsCodec, scratch, comp, minlz.LevelBalancedSIMD)
+		if err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("encode ts block: %w", err)
+		}
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.TsBlocks = append(footer.TsBlocks, BlockRef{
@@ -408,32 +454,29 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 1b. Compact uint16 minute-bucket blocks (offset from BaseMinute, ZSTD).
+	// 1b. RLE-encoded minute runs in footer (0 S3 GETs for GROUP BY minute).
 	minMin := tsToMinute(minTs)
 	maxMin := tsToMinute(maxTs)
 	if minMin >= 0 && maxMin >= minMin && (maxMin-minMin) <= 65535 {
 		footer.BaseMinute = minMin
-		for start := 0; start < n; start += fastBlockRows {
-			end := start + fastBlockRows
-			if end > n {
-				end = n
+		curOff := uint16(tsToMinute(rows[0].Timestamp) - minMin)
+		for i := 1; i < n; i++ {
+			off := uint16(tsToMinute(rows[i].Timestamp) - minMin)
+			if off != curOff {
+				footer.MinuteRuns = append(footer.MinuteRuns, MinuteRun{
+					MinOffset: curOff,
+					EndDoc:    uint32(i),
+				})
+				curOff = off
 			}
-			scratch = scratch[:0]
-			for i := start; i < end; i++ {
-				off := uint16(tsToMinute(rows[i].Timestamp) - minMin)
-				scratch = binary.LittleEndian.AppendUint16(scratch, off)
-			}
-			comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
-			off := int64(cbuf.Len())
-			cbuf.Write(comp)
-			footer.MinuteBlocks = append(footer.MinuteBlocks, BlockRef{
-				Offset: off,
-				Length: int32(len(comp)),
-			})
 		}
+		footer.MinuteRuns = append(footer.MinuteRuns, MinuteRun{
+			MinOffset: curOff,
+			EndDoc:    uint32(n),
+		})
 	}
 
-	// 2. SeverityText dictID blocks (large 512K-row blocks + ZSTD SpeedBetterCompression).
+	// 2. SeverityText dictID blocks (large 512K-row blocks + MinLZ LevelSmallestSIMD).
 	for start := 0; start < n; start += dictBlockRows {
 		end := start + dictBlockRows
 		if end > n {
@@ -449,7 +492,10 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 				scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].SevTextID)
 			}
 		}
-		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
+		comp, err = encodeBlock(footer.SevTextCodec, scratch, comp, minlz.LevelSmallestSIMD)
+		if err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("encode sev_text block: %w", err)
+		}
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.SevTextBlocks = append(footer.SevTextBlocks, BlockRef{
@@ -458,7 +504,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 3. SeverityNumber blocks.
+	// 3. SeverityNumber blocks (MinLZ LevelSmallestSIMD).
 	for start := 0; start < n; start += fastBlockRows {
 		end := start + fastBlockRows
 		if end > n {
@@ -468,7 +514,10 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		for i := start; i < end; i++ {
 			scratch = append(scratch, rows[i].SeverityNumber)
 		}
-		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
+		comp, err = encodeBlock(footer.SevNumCodec, scratch, comp, minlz.LevelSmallestSIMD)
+		if err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("encode sev_num block: %w", err)
+		}
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.SevNumBlocks = append(footer.SevNumBlocks, BlockRef{
@@ -477,7 +526,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 4. ScopeName dictID blocks (large 512K-row blocks, uint8 when <=256 + ZSTD SpeedBetterCompression).
+	// 4. ScopeName dictID blocks (large 512K-row blocks, uint8 when <=256 + MinLZ LevelSmallestSIMD).
 	for start := 0; start < n; start += dictBlockRows {
 		end := start + dictBlockRows
 		if end > n {
@@ -493,7 +542,10 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 				scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].ScopeID)
 			}
 		}
-		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
+		comp, err = encodeBlock(footer.ScopeCodec, scratch, comp, minlz.LevelSmallestSIMD)
+		if err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("encode scope block: %w", err)
+		}
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.ScopeBlocks = append(footer.ScopeBlocks, BlockRef{
@@ -637,48 +689,146 @@ func (r *ColsReader) ServiceName(docID uint32) string {
 	return ""
 }
 
+// tsBlockMatch classifies a TsBlock against [minTs, maxTs] using only footer
+// metadata (0 S3 GETs):
+//   -1: no doc in blkIdx can satisfy [minTs, maxTs]
+//   +1: every doc in blkIdx satisfies [minTs, maxTs]
+//    0: blkIdx partially overlaps and per-doc Timestamp check is needed.
+func (r *ColsReader) tsBlockMatch(blkIdx int, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64) int {
+	if !hasMinTs && !hasMaxTs {
+		return 1
+	}
+	if blkIdx < 0 || blkIdx >= len(r.Footer.TsBlocks) {
+		return 0
+	}
+	blk := r.Footer.TsBlocks[blkIdx]
+	if (hasMinTs && blk.MaxTs < minTs) || (hasMaxTs && blk.MinTs > maxTs) {
+		return -1
+	}
+	if (!hasMinTs || blk.MinTs >= minTs) && (!hasMaxTs || blk.MaxTs <= maxTs) {
+		return 1
+	}
+	return 0
+}
+
+// tightenRangeByTsBlocks narrows [minDoc, maxDoc) to only the TsBlocks
+// overlapping [minTs, maxTs] using footer metadata (0 S3 GETs). It also
+// returns the tight upper bound on MaxTs from the first overlapping block
+// (valid because each service slice is sorted by Timestamp DESC).
+func (r *ColsReader) tightenRangeByTsBlocks(minDoc, maxDoc uint32, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64) (newMin, newMax uint32, firstBlkMaxTs int64, hasFirstMax bool, ok bool) {
+	if maxDoc <= minDoc {
+		return 0, 0, 0, false, false
+	}
+	if (!hasMinTs && !hasMaxTs) || len(r.Footer.TsBlocks) == 0 || r.Footer.FastBlockRows == 0 {
+		return minDoc, maxDoc, 0, false, true
+	}
+	blkSize := r.Footer.FastBlockRows
+	firstBlk := int(minDoc / blkSize)
+	lastDoc := maxDoc - 1
+	if r.Footer.RowCount > 0 && lastDoc >= r.Footer.RowCount {
+		lastDoc = r.Footer.RowCount - 1
+	}
+	lastBlk := int(lastDoc / blkSize)
+	if firstBlk >= len(r.Footer.TsBlocks) {
+		return 0, 0, 0, false, false
+	}
+	if lastBlk >= len(r.Footer.TsBlocks) {
+		lastBlk = len(r.Footer.TsBlocks) - 1
+	}
+	ovFirst := -1
+	ovLast := -1
+	for b := firstBlk; b <= lastBlk; b++ {
+		if r.tsBlockMatch(b, hasMinTs, minTs, hasMaxTs, maxTs) >= 0 {
+			if ovFirst == -1 {
+				ovFirst = b
+			}
+			ovLast = b
+		}
+	}
+	if ovFirst == -1 {
+		return 0, 0, 0, false, false
+	}
+	newMin = minDoc
+	if start := uint32(ovFirst) * blkSize; start > newMin {
+		newMin = start
+	}
+	newMax = maxDoc
+	if end := uint32(ovLast+1) * blkSize; end < newMax {
+		newMax = end
+	}
+	if newMax <= newMin {
+		return 0, 0, 0, false, false
+	}
+	return newMin, newMax, r.Footer.TsBlocks[ovFirst].MaxTs, true, true
+}
+
 type ColsQuerySession struct {
-	r              *ColsReader
-	tsBlocks       map[int][]int64
-	minuteBlocks   map[int][]uint16
-	sevTxtBlocks   map[int][]uint32
-	sevNumBlocks   map[int][]uint8
-	scopeBlocks    map[int][]uint16
-	bodyBlocks     map[int][]string
-	tsPrefetch     *colPrefetchBuf
-	minutePrefetch *colPrefetchBuf
-	sevTxtPrefetch *colPrefetchBuf
-	sevNumPrefetch *colPrefetchBuf
-	scopePrefetch  *colPrefetchBuf
-	bodyPrefetch   *colPrefetchBuf
-	sevTxtFlatBase uint32
-	sevTxtFlatU8   []uint8
-	sevTxtFlatU16  []uint16
-	scopeFlatBase  uint32
-	scopeFlatU8    []uint8
-	scopeFlatU16   []uint16
-	err            error
+	r               *ColsReader
+	tsBlocks        map[int][]int64
+	minuteBlocks    map[int][]uint16
+	sevTxtBlocks    map[int][]uint32
+	sevNumBlocks    map[int][]uint8
+	scopeBlocks     map[int][]uint16
+	bodyBlocks      map[int][]string
+	tsPrefetch      *colPrefetchBuf
+	minutePrefetch  *colPrefetchBuf
+	sevTxtPrefetch  *colPrefetchBuf
+	sevNumPrefetch  *colPrefetchBuf
+	scopePrefetch   *colPrefetchBuf
+	bodyPrefetch    *colPrefetchBuf
+	sevTxtFlatBase  uint32
+	sevTxtFlatU8    []uint8
+	sevTxtFlatU16   []uint16
+	scopeFlatBase   uint32
+	scopeFlatU8     []uint8
+	scopeFlatU16    []uint16
+	minuteRunCursor int
+	err             error
 }
 
 func (r *ColsReader) NewQuerySession() *ColsQuerySession {
 	return &ColsQuerySession{r: r}
 }
 
+// Close returns pooled flat column buffers back to sync.Pool.
+// Callers using async prefetch must wait for prefetch completion before Close.
+func (s *ColsQuerySession) Close() {
+	if s == nil {
+		return
+	}
+	if s.sevTxtFlatU8 != nil {
+		putFlatU8(s.sevTxtFlatU8)
+		s.sevTxtFlatU8 = nil
+	}
+	if s.sevTxtFlatU16 != nil {
+		putFlatU16(s.sevTxtFlatU16)
+		s.sevTxtFlatU16 = nil
+	}
+	if s.scopeFlatU8 != nil {
+		putFlatU8(s.scopeFlatU8)
+		s.scopeFlatU8 = nil
+	}
+	if s.scopeFlatU16 != nil {
+		putFlatU16(s.scopeFlatU16)
+		s.scopeFlatU16 = nil
+	}
+}
+
 func (s *ColsQuerySession) Err() error { return s.err }
 
-func (s *ColsQuerySession) readBlock(ref BlockRef) ([]byte, error) {
+func (s *ColsQuerySession) readBlock(codec uint8, ref BlockRef) ([]byte, error) {
 	comp := make([]byte, ref.Length)
 	if _, err := s.r.ra.ReadAt(comp, ref.Offset); err != nil {
 		return nil, err
 	}
-	return sharedZDec.DecodeAll(comp, nil)
+	return decodeBlock(codec, comp, nil)
 }
 
-func (s *ColsQuerySession) readBlockPrefetched(p *colPrefetchBuf, blkIdx int, ref BlockRef) ([]byte, error) {
+func (s *ColsQuerySession) readBlockPrefetched(codec uint8, p *colPrefetchBuf, blkIdx int, ref BlockRef) ([]byte, error) {
 	if comp, ok := p.slice(blkIdx, ref); ok {
-		return sharedZDec.DecodeAll(comp, nil)
+		return decodeBlock(codec, comp, nil)
 	}
-	return s.readBlock(ref)
+	return s.readBlock(codec, ref)
 }
 
 func (s *ColsQuerySession) blockRowCount(blkIdx int, blkSize uint32) int {
@@ -709,7 +859,7 @@ func (s *ColsQuerySession) Timestamp(docID uint32) (int64, bool) {
 			s.err = fmt.Errorf("ts block %d out of range", blkIdx)
 			return 0, false
 		}
-		raw, err := s.readBlockPrefetched(s.tsPrefetch, blkIdx, s.r.Footer.TsBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.TsCodec, s.tsPrefetch, blkIdx, s.r.Footer.TsBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -747,6 +897,33 @@ func (s *ColsQuerySession) MinuteBucket(docID uint32) (uint32, bool) {
 	if s.err != nil {
 		return 0, false
 	}
+	if runs := s.r.Footer.MinuteRuns; len(runs) > 0 {
+		if len(runs) == 1 {
+			if docID >= runs[0].EndDoc {
+				return 0, false
+			}
+			return uint32(s.r.Footer.BaseMinute + int64(runs[0].MinOffset)), true
+		}
+		cur := s.minuteRunCursor
+		if cur < len(runs) && (cur == 0 || docID >= runs[cur-1].EndDoc) {
+			for cur < len(runs) && docID >= runs[cur].EndDoc {
+				cur++
+			}
+			if cur < len(runs) {
+				s.minuteRunCursor = cur
+				return uint32(s.r.Footer.BaseMinute + int64(runs[cur].MinOffset)), true
+			}
+			return 0, false
+		}
+		idx := sort.Search(len(runs), func(i int) bool {
+			return runs[i].EndDoc > docID
+		})
+		if idx >= len(runs) {
+			return 0, false
+		}
+		s.minuteRunCursor = idx
+		return uint32(s.r.Footer.BaseMinute + int64(runs[idx].MinOffset)), true
+	}
 	if len(s.r.Footer.MinuteBlocks) == 0 {
 		ts, ok := s.Timestamp(docID)
 		if !ok {
@@ -766,7 +943,7 @@ func (s *ColsQuerySession) MinuteBucket(docID uint32) (uint32, bool) {
 			s.err = fmt.Errorf("minute block %d out of range", blkIdx)
 			return 0, false
 		}
-		raw, err := s.readBlockPrefetched(s.minutePrefetch, blkIdx, s.r.Footer.MinuteBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.MinuteCodec, s.minutePrefetch, blkIdx, s.r.Footer.MinuteBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -815,7 +992,7 @@ func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
 	}
 	arr, ok := s.sevTxtBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlockPrefetched(s.sevTxtPrefetch, blkIdx, s.r.Footer.SevTextBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.SevTextCodec, s.sevTxtPrefetch, blkIdx, s.r.Footer.SevTextBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -848,7 +1025,7 @@ func (s *ColsQuerySession) SeverityNumber(docID uint32) (uint8, bool) {
 	}
 	arr, ok := s.sevNumBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlockPrefetched(s.sevNumPrefetch, blkIdx, s.r.Footer.SevNumBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.SevNumCodec, s.sevNumPrefetch, blkIdx, s.r.Footer.SevNumBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -886,7 +1063,7 @@ func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
 	}
 	arr, ok := s.scopeBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlockPrefetched(s.scopePrefetch, blkIdx, s.r.Footer.ScopeBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.ScopeCodec, s.scopePrefetch, blkIdx, s.r.Footer.ScopeBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return 0, false
@@ -919,7 +1096,7 @@ func (s *ColsQuerySession) Body(docID uint32) (string, error) {
 	}
 	arr, ok := s.bodyBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlockPrefetched(s.bodyPrefetch, blkIdx, s.r.Footer.BodyBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.r.Footer.BodyCodec, s.bodyPrefetch, blkIdx, s.r.Footer.BodyBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return "", err

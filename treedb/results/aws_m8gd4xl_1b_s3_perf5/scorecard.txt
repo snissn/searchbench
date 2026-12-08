@@ -1,0 +1,104 @@
+=== 1. SEMANTIC PARITY CHECK (57/57) ===
+Perf5 HTTP 200 tries: 513/513
+Perf5 R1 vs Perf4 R1 exact semantic matches: 57/57
+Perf5 R1==R2==R3 exact semantic determinism: 57/57
+
+=== 2. OFFICIAL 5-WAY SCORECARD (57 SHARED QUERIES) ===
+Engine           Cold GM(ms)  Hot GM(ms)  Hippo Cold  Hippo Hot(5w)  Hippo Hot(S3)  #1 Cold #1 Hot(S3)
+TreeDB Perf5           237.3       187.1       1.14x          1.88x          1.32x    38/57      30/57
+Datadog BYOC           515.2       338.2       2.14x          2.78x          1.95x    17/57      24/57
+ClickHouse            1343.4       894.1       5.50x          7.16x          5.03x     1/57       2/57
+OpenSearch            6089.5       265.3      24.73x          2.32x       local-fc     0/57   local-fc
+DuckDB                7768.7      6683.3      31.56x         52.95x         37.15x     1/57       1/57
+
+Perf4 -> Perf5 Cold GM: 267.8 ms -> 237.3 ms (-11.4%, 1.13x faster)
+Perf4 -> Perf5 Hot  GM: 206.9 ms -> 187.1 ms (-9.6%, 1.11x faster)
+Perf4 -> Perf5 Hippo Cold: 1.15x -> 1.14x (Datadog BYOC: 1.91x -> 2.14x)
+Perf4 -> Perf5 #1 Cold Wins: 37/57 -> 38/57
+
+=== 3. PER-CATEGORY GEOMEAN (COLD / HOT ms) ===
+
+Category: count (28 queries)
+  TreeDB Perf5     cold=   206.6 ms  hot=   152.7 ms  hippo_cold=1.15x
+  TreeDB Perf4     cold=   205.9 ms  hot=   150.8 ms  hippo_cold=-
+  Datadog BYOC     cold=   411.7 ms  hot=   243.3 ms  hippo_cold=1.77x
+  ClickHouse       cold=  1541.8 ms  hot=  1074.8 ms  hippo_cold=6.52x
+  OpenSearch       cold=  4955.8 ms  hot=   246.4 ms  hippo_cold=20.81x
+  DuckDB           cold= 12683.5 ms  hot= 11913.6 ms  hippo_cold=53.15x
+
+Category: group_by (13 queries)
+  TreeDB Perf5     cold=   344.0 ms  hot=   307.5 ms  hippo_cold=1.27x
+  TreeDB Perf4     cold=   517.0 ms  hot=   465.7 ms  hippo_cold=-
+  Datadog BYOC     cold=   546.3 ms  hot=   371.2 ms  hippo_cold=1.99x
+  ClickHouse       cold=  1160.4 ms  hot=   819.4 ms  hippo_cold=4.18x
+  OpenSearch       cold=  7347.5 ms  hot=  1195.5 ms  hippo_cold=26.23x
+  DuckDB           cold= 12245.0 ms  hot= 11757.1 ms  hippo_cold=43.69x
+
+Category: recent (16 queries)
+  TreeDB Perf5     cold=   223.8 ms  hot=   178.3 ms  hippo_cold=1.02x
+  TreeDB Perf4     cold=   248.6 ms  hot=   186.2 ms  hippo_cold=-
+  Datadog BYOC     cold=   727.2 ms  hot=   557.9 ms  hippo_cold=3.14x
+  ClickHouse       cold=  1188.9 ms  hot=   695.3 ms  hippo_cold=5.10x
+  OpenSearch       cold=  7496.8 ms  hot=    88.8 ms  hippo_cold=31.90x
+  DuckDB           cold=  2276.3 ms  hot=  1535.8 ms  hippo_cold=9.74x
+
+=== 4. S3 GETS & S3 BYTES (57 QUERIES, COLD) ===
+TreeDB Perf4: gets=17,710  bytes=14,206,919,744 (14.21 GB / 13.23 GiB)
+TreeDB Perf5: gets=15,214  bytes=16,482,214,031 (16.48 GB / 15.35 GiB)
+Delta Perf4->Perf5: gets -14.1%, bytes +16.0%
+
+Baseline S3 requests (from hippo-20261105/s3_requests.json, 57 shared queries cold):
+  Datadog BYOC     cold_gets=26,384  cold_bytes=37.96 GB (35.36 GiB)
+  ClickHouse       cold_gets=64,111  cold_bytes=51.27 GB (47.74 GiB)
+  OpenSearch       cold_gets=10,596  cold_bytes=88.89 GB (82.78 GiB)
+  DuckDB           cold_gets=401,572  cold_bytes=357.43 GB (332.89 GiB)
+
+=== 5. PER-ASSET S3 STORAGE BREAKDOWN ===
+Perf4 Total: 41,660,860,417 B (41.661 GB / 38.800 GiB), 193 objects
+Perf5 Total: 41,991,340,850 B (41.991 GB / 39.107 GiB), 193 objects (+0.79%)
+  cols.tca         Perf4= 10.139 GB ( 9.443 GiB) -> Perf5= 10.100 GB ( 9.406 GiB)  [-0.38%]
+  extra.tca        Perf4= 13.376 GB (12.458 GiB) -> Perf5= 13.376 GB (12.458 GiB)  [+0.00%]
+  splitset.json    Perf4=  0.000 GB ( 0.000 GiB) -> Perf5=  0.000 GB ( 0.000 GiB)  [+0.00%]
+  text_v3.tca      Perf4= 18.145 GB (16.899 GiB) -> Perf5= 18.515 GB (17.243 GiB)  [+2.04%]
+
+=== 6. LOAD METRICS (Perf4 vs Perf5) ===
+Perf4: wall=1:45:08 (6308.0s), CPU=12538.2s (3.483 core-h), peak_RSS=27.90 GiB, swaps=0
+Perf5: wall=1:42:58 (6178.0s), CPU=12297.6s (3.416 core-h), peak_RSS=27.58 GiB, swaps=0
+
+=== 7. AWS COST MODEL ($0.92/hr m8gd.4xl, $0.023/decimal-GB-mo S3, $0.0004/1k GETs) ===
+Engine         Ingest(core-h)  Storage/mo(GB)  1k Search(comp+GET)  Total(1mo+1kQ)
+TreeDB Perf5   $       0.196 $        0.966 $   0.230 ($0.123+$0.107) $        1.392
+TreeDB Perf4   $       0.200 $        0.958 $   0.261 ($0.136+$0.124) $        1.419
+Datadog BYOC   $       0.419 $        1.040 $   0.369 ($0.183+$0.185) $        1.827
+ClickHouse     $       0.149 $        1.435 $   0.959 ($0.509+$0.450) $        2.543
+OpenSearch     $       0.804 $        1.976 $   2.054 ($1.980+$0.074) $        4.834
+DuckDB         $       0.161 $        0.611 $   5.577 ($2.759+$2.818) $        6.348
+  Break-even TreeDB Perf5   vs DuckDB: fixed_diff=$+0.391, save/1kQ=$5.347 -> 73 queries/mo
+  Break-even TreeDB Perf4   vs DuckDB: fixed_diff=$+0.387, save/1kQ=$5.316 -> 73 queries/mo
+  Break-even Datadog BYOC   vs DuckDB: fixed_diff=$+0.687, save/1kQ=$5.208 -> 132 queries/mo
+  Break-even ClickHouse     vs DuckDB: fixed_diff=$+0.812, save/1kQ=$4.618 -> 176 queries/mo
+  Break-even OpenSearch     vs DuckDB: fixed_diff=$+2.008, save/1kQ=$3.523 -> 570 queries/mo
+
+=== 8. TOP PER-QUERY SPEEDUPS & REGRESSIONS (Perf4 -> Perf5 Cold) ===
+Top 12 speedups:
+  Q61:   553.1ms ->    82.9ms ( 6.67x faster)  GETs:  128 ->   29  [task=group_by filter=term freq=hi (key=minute)]
+  Q65:   512.1ms ->    90.3ms ( 5.67x faster)  GETs:  128 ->   29  [task=group_by filter=term freq=hi (key=minute, NO order by)]
+  Q64:   756.9ms ->   245.0ms ( 3.09x faster)  GETs:  256 ->  192  [task=group_by filter=or freq=hi (key=minute)]
+  Q73:   279.1ms ->   153.1ms ( 1.82x faster)  GETs:  130 ->   66  [task=recent filter=window (pure time-series tail: recent cart logs, no text search)]
+  Q62:   464.4ms ->   276.1ms ( 1.68x faster)  GETs:  192 ->  128  [task=group_by filter=and freq=hi (key=minute)]
+  Q76:   177.4ms ->   121.6ms ( 1.46x faster)  GETs:    5 ->    5  [task=recent filter=and,window freq=hi (checkout failed&order, NO order by)]
+  Q19:   462.6ms ->   320.5ms ( 1.44x faster)  GETs:   64 ->   64  [task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)]
+  Q67:   675.6ms ->   481.4ms ( 1.40x faster)  GETs:  256 ->  256  [task=group_by filter=or freq=hi (two keys: SeverityText, ScopeName)]
+  Q77:   139.7ms ->   101.3ms ( 1.38x faster)  GETs:   35 ->   35  [task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)]
+  Q70:  1592.8ms ->  1253.1ms ( 1.27x faster)  GETs: 1312 ->  769  [task=recent filter=term,window freq=hi (recent error logs in a 6h window)]
+  Q57:   621.5ms ->   498.3ms ( 1.25x faster)  GETs:  192 ->  192  [task=group_by filter=or freq=hi (key=ScopeName, top 20 ordered)]
+  Q28:   374.7ms ->   321.2ms ( 1.17x faster)  GETs:  128 ->  128  [task=count filter=and,negation freq=hi (error but NOT cache)]
+Top 8 slowest / regressions:
+  Q21:   111.7ms ->   142.4ms ( 1.27x)  GETs:   64 ->   64  [task=count filter=prefix freq=hi (charg)]
+  Q74:   338.0ms ->   424.8ms ( 1.26x)  GETs:  773 ->  407  [task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)]
+  Q66:   267.8ms ->   336.4ms ( 1.26x)  GETs:  128 ->  128  [task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)]
+  Q54:   423.8ms ->   509.1ms ( 1.20x)  GETs:  192 ->  192  [task=group_by filter=or freq=hi (key=SeverityText, ordered)]
+  Q30:     0.8ms ->     1.0ms ( 1.19x)  GETs:    0 ->    0  [task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)]
+  Q79:   203.2ms ->   235.3ms ( 1.16x)  GETs:   11 ->   11  [task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)]
+  Q02:     0.8ms ->     1.0ms ( 1.16x)  GETs:    0 ->    0  [task=count filter=term freq=lo]
+  Q12:  1054.5ms ->  1213.7ms ( 1.15x)  GETs: 1024 -> 1024  [task=count filter=phrase freq=lo (phrase, 8 tokens)]
