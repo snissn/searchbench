@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -250,6 +251,7 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 				readDur := time.Since(tRead)
 				desc, err := buildAndPublishSplit(ctx, backend, prefix, job.idx, sb, readDur)
 				sb = nil
+				debug.FreeOSMemory()
 				if err != nil {
 					setErr(err)
 					continue
@@ -415,8 +417,10 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 
 	// Build text_v3.tca on Body (zero-copy unsafe.String slice into bodyArena).
 	tw := collections.NewTextV3Writer(collections.TextV3WriterOptions{
-		Analyzer:       collections.TextAnalyzerSplitByNonAlpha,
-		StorePositions: true,
+		Analyzer:          collections.TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
 	})
 	bodyArena := sb.bodyArena
 	for i := range rows {
@@ -436,21 +440,25 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 	}
 	textBytes := textBuf.Bytes()
 	tw = nil
+	textRef, err := putAsset(ctx, backend, fullSplitPrefix, "text_v3.tca", textBytes)
+	textBytes = nil
+	textBuf = bytes.Buffer{}
+	if err != nil {
+		return objstore.SplitDescriptor{}, err
+	}
+	runtime.GC()
 
 	colsBytes, extraBytes, services, minTs, maxTs, err := writeColsAndExtra(sb)
 	if err != nil {
 		return objstore.SplitDescriptor{}, fmt.Errorf("%s writeColsAndExtra: %w", splitID, err)
 	}
-
-	textRef, err := putAsset(ctx, backend, fullSplitPrefix, "text_v3.tca", textBytes)
-	if err != nil {
-		return objstore.SplitDescriptor{}, err
-	}
 	colsRef, err := putAsset(ctx, backend, fullSplitPrefix, "cols.tca", colsBytes)
+	colsBytes = nil
 	if err != nil {
 		return objstore.SplitDescriptor{}, err
 	}
 	extraRef, err := putAsset(ctx, backend, fullSplitPrefix, "extra.tca", extraBytes)
+	extraBytes = nil
 	if err != nil {
 		return objstore.SplitDescriptor{}, err
 	}
