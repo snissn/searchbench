@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/klauspost/compress v1.20.5
 	github.com/parquet-go/parquet-go v0.33.0
-	github.com/snissn/gomap v0.6.2-0.20261208002225-1850e43c0ef2
+	github.com/snissn/gomap v0.6.2-0.20261208025505-ee01997afcd1
 )
 
 require (

@@ -1,0 +1,23 @@
+	Command being timed: "/mnt/nvme/treedb-searchbench load --input-dir /mnt/nvme/data --splits 64 --workers 2"
+	User time (seconds): 11607.50
+	System time (seconds): 1080.07
+	Percent of CPU this job got: 200%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:45:42
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 62839152
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 92
+	Minor (reclaiming a frame) page faults: 898017460
+	Voluntary context switches: 6252298
+	Involuntary context switches: 53059
+	Swaps: 0
+	File system inputs: 73407280
+	File system outputs: 264
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
