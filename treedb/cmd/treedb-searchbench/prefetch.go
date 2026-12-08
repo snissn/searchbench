@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"sync"
@@ -59,11 +60,10 @@ func (p *colPrefetchBuf) slice(blkIdx int, ref BlockRef) ([]byte, bool) {
 	return sp.data[rel:end], true
 }
 
-func prefetchBlocks(r *ColsReader, blocks []BlockRef, minDoc, maxDoc uint32, hasMaxDoc bool) (*colPrefetchBuf, error) {
-	if len(blocks) == 0 || r.Footer.RowCount == 0 {
+func prefetchBlocks(r *ColsReader, blocks []BlockRef, blkSize uint32, minDoc, maxDoc uint32, hasMaxDoc bool) (*colPrefetchBuf, error) {
+	if len(blocks) == 0 || r.Footer.RowCount == 0 || blkSize == 0 {
 		return nil, nil
 	}
-	blkSize := r.Footer.FastBlockRows
 	firstBlk := int(minDoc / blkSize)
 	lastDoc := r.Footer.RowCount - 1
 	if hasMaxDoc {
@@ -103,6 +103,65 @@ func prefetchBlocks(r *ColsReader, blocks []BlockRef, minDoc, maxDoc uint32, has
 			data:     buf,
 		}},
 	}, nil
+}
+
+// prefetchDictColumnFlat fetches the contiguous block span for a dict-encoded
+// column in 1 bulk Range GET and immediately decodes it into a single flat
+// []uint8 (width==1) or []uint16 (width==2) slice covering [baseDoc..endDoc).
+func prefetchDictColumnFlat(r *ColsReader, blocks []BlockRef, blkSize uint32, width uint8, minDoc, maxDoc uint32, hasMaxDoc bool) (baseDoc uint32, flat8 []uint8, flat16 []uint16, err error) {
+	p, err := prefetchBlocks(r, blocks, blkSize, minDoc, maxDoc, hasMaxDoc)
+	if err != nil || p == nil || len(p.spans) == 0 {
+		return 0, nil, nil, err
+	}
+	sp := &p.spans[0]
+	baseDoc = uint32(sp.firstBlk) * blkSize
+	endDoc := uint32(sp.lastBlk+1) * blkSize
+	if endDoc > r.Footer.RowCount {
+		endDoc = r.Footer.RowCount
+	}
+	if endDoc <= baseDoc {
+		return 0, nil, nil, nil
+	}
+	totalRows := int(endDoc - baseDoc)
+
+	if width == 1 {
+		flat8 = make([]uint8, 0, totalRows)
+		for blkIdx := sp.firstBlk; blkIdx <= sp.lastBlk; blkIdx++ {
+			comp, ok := p.slice(blkIdx, blocks[blkIdx])
+			if !ok {
+				return 0, nil, nil, fmt.Errorf("missing prefetched dict block %d", blkIdx)
+			}
+			flat8, err = sharedZDec.DecodeAll(comp, flat8)
+			if err != nil {
+				return 0, nil, nil, fmt.Errorf("decode dict block %d: %w", blkIdx, err)
+			}
+		}
+		if len(flat8) < totalRows {
+			return 0, nil, nil, fmt.Errorf("corrupt dict column: decoded %d rows, want %d", len(flat8), totalRows)
+		}
+		return baseDoc, flat8, nil, nil
+	}
+
+	flat16 = make([]uint16, 0, totalRows)
+	var raw []byte
+	for blkIdx := sp.firstBlk; blkIdx <= sp.lastBlk; blkIdx++ {
+		comp, ok := p.slice(blkIdx, blocks[blkIdx])
+		if !ok {
+			return 0, nil, nil, fmt.Errorf("missing prefetched dict block %d", blkIdx)
+		}
+		raw, err = sharedZDec.DecodeAll(comp, raw[:0])
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("decode dict block %d: %w", blkIdx, err)
+		}
+		cnt := len(raw) / 2
+		for i := 0; i < cnt; i++ {
+			flat16 = append(flat16, binary.LittleEndian.Uint16(raw[i*2:i*2+2]))
+		}
+	}
+	if len(flat16) < totalRows {
+		return 0, nil, nil, fmt.Errorf("corrupt dict16 column: decoded %d rows, want %d", len(flat16), totalRows)
+	}
+	return baseDoc, nil, flat16, nil
 }
 
 // buildCoalescedSpans sorts and deduplicates blkIndices, then merges consecutive
@@ -241,7 +300,7 @@ func startAsyncPrefetch(fns ...func() error) func() error {
 }
 
 func (s *ColsQuerySession) PrefetchTimestamp(minDoc, maxDoc uint32, hasMaxDoc bool) error {
-	p, err := prefetchBlocks(s.r, s.r.Footer.TsBlocks, minDoc, maxDoc, hasMaxDoc)
+	p, err := prefetchBlocks(s.r, s.r.Footer.TsBlocks, s.r.Footer.FastBlockRows, minDoc, maxDoc, hasMaxDoc)
 	if err != nil {
 		return err
 	}
@@ -312,7 +371,7 @@ func (s *ColsQuerySession) PrefetchMinute(minDoc, maxDoc uint32, hasMaxDoc bool)
 	if len(s.r.Footer.MinuteBlocks) == 0 {
 		return s.PrefetchTimestamp(minDoc, maxDoc, hasMaxDoc)
 	}
-	p, err := prefetchBlocks(s.r, s.r.Footer.MinuteBlocks, minDoc, maxDoc, hasMaxDoc)
+	p, err := prefetchBlocks(s.r, s.r.Footer.MinuteBlocks, s.r.Footer.FastBlockRows, minDoc, maxDoc, hasMaxDoc)
 	if err != nil {
 		return err
 	}
@@ -321,16 +380,21 @@ func (s *ColsQuerySession) PrefetchMinute(minDoc, maxDoc uint32, hasMaxDoc bool)
 }
 
 func (s *ColsQuerySession) PrefetchSeverityText(minDoc, maxDoc uint32, hasMaxDoc bool) error {
-	p, err := prefetchBlocks(s.r, s.r.Footer.SevTextBlocks, minDoc, maxDoc, hasMaxDoc)
+	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
+		s.r, s.r.Footer.SevTextBlocks, s.r.dictBlockRows(), s.r.Footer.SevTextWidth,
+		minDoc, maxDoc, hasMaxDoc,
+	)
 	if err != nil {
 		return err
 	}
-	s.sevTxtPrefetch = p
+	s.sevTxtFlatBase = baseDoc
+	s.sevTxtFlatU8 = flat8
+	s.sevTxtFlatU16 = flat16
 	return nil
 }
 
 func (s *ColsQuerySession) PrefetchSeverityNumber(minDoc, maxDoc uint32, hasMaxDoc bool) error {
-	p, err := prefetchBlocks(s.r, s.r.Footer.SevNumBlocks, minDoc, maxDoc, hasMaxDoc)
+	p, err := prefetchBlocks(s.r, s.r.Footer.SevNumBlocks, s.r.Footer.FastBlockRows, minDoc, maxDoc, hasMaxDoc)
 	if err != nil {
 		return err
 	}
@@ -339,10 +403,15 @@ func (s *ColsQuerySession) PrefetchSeverityNumber(minDoc, maxDoc uint32, hasMaxD
 }
 
 func (s *ColsQuerySession) PrefetchScopeName(minDoc, maxDoc uint32, hasMaxDoc bool) error {
-	p, err := prefetchBlocks(s.r, s.r.Footer.ScopeBlocks, minDoc, maxDoc, hasMaxDoc)
+	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
+		s.r, s.r.Footer.ScopeBlocks, s.r.dictBlockRows(), s.r.scopeWidth(),
+		minDoc, maxDoc, hasMaxDoc,
+	)
 	if err != nil {
 		return err
 	}
-	s.scopePrefetch = p
+	s.scopeFlatBase = baseDoc
+	s.scopeFlatU8 = flat8
+	s.scopeFlatU16 = flat16
 	return nil
 }

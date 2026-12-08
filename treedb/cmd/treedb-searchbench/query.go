@@ -378,10 +378,33 @@ func (s *Server) execGroupBy(
 				})
 				defer wait()
 				dict := sp.cols.Footer.SeverityTextDict
+				var (
+					ready  bool
+					base   uint32
+					flat8  []uint8
+					flat16 []uint16
+				)
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
-					if perr := wait(); perr != nil {
-						sess.err = perr
-						return 0, false
+					if !ready {
+						if perr := wait(); perr != nil {
+							sess.err = perr
+							return 0, false
+						}
+						ready = true
+						base = sess.sevTxtFlatBase
+						flat8 = sess.sevTxtFlatU8
+						flat16 = sess.sevTxtFlatU16
+					}
+					if flat8 != nil {
+						idx := docID - base
+						if idx < uint32(len(flat8)) {
+							return uint32(flat8[idx]), true
+						}
+					} else if flat16 != nil {
+						idx := docID - base
+						if idx < uint32(len(flat16)) {
+							return uint32(flat16[idx]), true
+						}
 					}
 					return sess.SeverityTextID(docID)
 				})
@@ -409,10 +432,33 @@ func (s *Server) execGroupBy(
 				})
 				defer wait()
 				dict := sp.cols.Footer.ScopeNameDict
+				var (
+					ready  bool
+					base   uint32
+					flat8  []uint8
+					flat16 []uint16
+				)
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
-					if perr := wait(); perr != nil {
-						sess.err = perr
-						return 0, false
+					if !ready {
+						if perr := wait(); perr != nil {
+							sess.err = perr
+							return 0, false
+						}
+						ready = true
+						base = sess.scopeFlatBase
+						flat8 = sess.scopeFlatU8
+						flat16 = sess.scopeFlatU16
+					}
+					if flat8 != nil {
+						idx := docID - base
+						if idx < uint32(len(flat8)) {
+							return uint32(flat8[idx]), true
+						}
+					} else if flat16 != nil {
+						idx := docID - base
+						if idx < uint32(len(flat16)) {
+							return uint32(flat16[idx]), true
+						}
 					}
 					return sess.ScopeNameID(docID)
 				})
@@ -474,10 +520,77 @@ func (s *Server) execGroupBy(
 			defer wait()
 			sevDict := sp.cols.Footer.SeverityTextDict
 			scopeDict := sp.cols.Footer.ScopeNameDict
-			m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
+			var (
+				ready   bool
+				sevBase uint32
+				sev8    []uint8
+				scBase  uint32
+				sc8     []uint8
+			)
+			initFlat := func() bool {
 				if perr := wait(); perr != nil {
 					sess.err = perr
-					return 0, false
+					return false
+				}
+				ready = true
+				sevBase = sess.sevTxtFlatBase
+				sev8 = sess.sevTxtFlatU8
+				scBase = sess.scopeFlatBase
+				sc8 = sess.scopeFlatU8
+				return true
+			}
+			scopeLen := uint32(len(scopeDict))
+			denseSize := len(sevDict) * len(scopeDict)
+			if denseSize > 0 && denseSize <= 65536 {
+				counts, gerr := sp.text.GroupByCountDense(expr, opts, denseSize, func(docID uint32) (uint32, bool) {
+					if !ready {
+						if !initFlat() {
+							return 0, false
+						}
+					}
+					if sev8 != nil && sc8 != nil {
+						sIdx := docID - sevBase
+						cIdx := docID - scBase
+						if sIdx < uint32(len(sev8)) && cIdx < uint32(len(sc8)) {
+							return uint32(sev8[sIdx])*scopeLen + uint32(sc8[cIdx]), true
+						}
+					}
+					sevID, ok := sess.SeverityTextID(docID)
+					if !ok {
+						return 0, false
+					}
+					scID, ok := sess.ScopeNameID(docID)
+					if !ok {
+						return 0, false
+					}
+					return sevID*scopeLen + scID, true
+				})
+				if perr := wait(); perr != nil && gerr == nil {
+					gerr = perr
+				}
+				if gerr != nil {
+					return gerr
+				}
+				if err := sess.Err(); err != nil {
+					return err
+				}
+				mu.Lock()
+				for k, cnt := range counts {
+					if cnt > 0 {
+						sevID := uint32(k) / scopeLen
+						scID := uint32(k) % scopeLen
+						key := sevDict[sevID] + "\t" + scopeDict[scID]
+						merged[key] += cnt
+					}
+				}
+				mu.Unlock()
+				return nil
+			}
+			m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
+				if !ready {
+					if !initFlat() {
+						return 0, false
+					}
 				}
 				sevID, ok := sess.SeverityTextID(docID)
 				if !ok {
@@ -591,7 +704,7 @@ func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, 
 			batchList = append(batchList, b)
 		}
 		b.bodyBlks = append(b.bodyBlks, int(w.docID/b.cols.Footer.BodyBlockRows))
-		b.sevTxtBlks = append(b.sevTxtBlks, int(w.docID/b.cols.Footer.FastBlockRows))
+		b.sevTxtBlks = append(b.sevTxtBlks, int(w.docID/b.cols.dictBlockRows()))
 		if !w.hasTs {
 			b.tsBlks = append(b.tsBlks, int(w.docID/b.cols.Footer.FastBlockRows))
 		}

@@ -15,21 +15,25 @@ import (
 
 const (
 	colsMagic     = "TDBCOL01"
-	extraMagic    = "TDBEXT01"
 	fastBlockRows = 65536
+	dictBlockRows = 524288
 	bodyBlockRows = 512
-	extraBlkRows  = 4096
 )
 
 var (
-	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
-	sharedZEnc  *zstd.Encoder
-	sharedZDec  *zstd.Decoder
+	crc32cTable      = crc32.MakeTable(crc32.Castagnoli)
+	sharedZEnc       *zstd.Encoder
+	sharedZBetterEnc *zstd.Encoder
+	sharedZDec       *zstd.Decoder
 )
 
 func init() {
 	var err error
 	sharedZEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	if err != nil {
+		panic(err)
+	}
+	sharedZBetterEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
 	if err != nil {
 		panic(err)
 	}
@@ -59,8 +63,10 @@ type ColsFooter struct {
 	MinTimestamp     int64          `json:"min_timestamp"`
 	MaxTimestamp     int64          `json:"max_timestamp"`
 	FastBlockRows    uint32         `json:"fast_block_rows"`
+	DictBlockRows    uint32         `json:"dict_block_rows,omitempty"`
 	BodyBlockRows    uint32         `json:"body_block_rows"`
-	SevTextWidth     uint8          `json:"sev_text_width"` // 1 = uint8, 2 = uint16
+	SevTextWidth     uint8          `json:"sev_text_width"`          // 1 = uint8, 2 = uint16
+	ScopeWidth       uint8          `json:"scope_width,omitempty"`   // 1 = uint8, 2 = uint16 (0 => 2)
 	Services         []ServiceRange `json:"services"`
 	SeverityTextDict []string       `json:"severity_text_dict"`
 	ScopeNameDict    []string       `json:"scope_name_dict"`
@@ -107,25 +113,44 @@ type compactRow struct {
 }
 
 type splitBuffer struct {
-	rows       []compactRow
-	bodyArena  []byte
-	extraArena []byte
-	services   []string
-	svcMap     map[string]uint16
-	sevTexts   []string
-	sevMap     map[string]uint16
-	scopes     []string
-	scopeMap   map[string]uint16
+	rows          []compactRow
+	bodyArena     []byte
+	extraArena    []byte
+	services      []string
+	svcMap        map[string]uint16
+	sevTexts      []string
+	sevMap        map[string]uint16
+	scopes        []string
+	scopeMap      map[string]uint16
+	resSchemas    []string
+	resSchemaMap  map[string]uint32
+	resAttrs      []string
+	resAttrsMap   map[string]uint32
+	scopeSchemas  []string
+	scopeSchemaM  map[string]uint32
+	scopeVersions []string
+	scopeVerMap   map[string]uint32
+	scopeAttrs    []string
+	scopeAttrsMap map[string]uint32
+	logAttrKeys   []string
+	logAttrKeyMap map[string]uint32
+	mapScratch    []byte
 }
 
 func newSplitBuffer(capRows int) *splitBuffer {
 	return &splitBuffer{
-		rows:       make([]compactRow, 0, capRows),
-		bodyArena:  make([]byte, 0, capRows*96),
-		extraArena: make([]byte, 0, capRows*128),
-		svcMap:     make(map[string]uint16, 64),
-		sevMap:     make(map[string]uint16, 32),
-		scopeMap:   make(map[string]uint16, 256),
+		rows:          make([]compactRow, 0, capRows),
+		bodyArena:     make([]byte, 0, capRows*96),
+		extraArena:    make([]byte, 0, capRows*96),
+		svcMap:        make(map[string]uint16, 64),
+		sevMap:        make(map[string]uint16, 32),
+		scopeMap:      make(map[string]uint16, 256),
+		resSchemaMap:  make(map[string]uint32, 16),
+		resAttrsMap:   make(map[string]uint32, 256),
+		scopeSchemaM:  make(map[string]uint32, 16),
+		scopeVerMap:   make(map[string]uint32, 16),
+		scopeAttrsMap: make(map[string]uint32, 16),
+		logAttrKeyMap: make(map[string]uint32, 128),
 	}
 }
 
@@ -156,6 +181,27 @@ func (sb *splitBuffer) internScope(s string) uint16 {
 	id := uint16(len(sb.scopes))
 	sb.scopes = append(sb.scopes, s)
 	sb.scopeMap[s] = id
+	return id
+}
+
+func internStr32(m map[string]uint32, slice *[]string, s string) uint32 {
+	if id, ok := m[s]; ok {
+		return id
+	}
+	id := uint32(len(*slice))
+	*slice = append(*slice, s)
+	m[s] = id
+	return id
+}
+
+func internBytes32(m map[string]uint32, slice *[]string, b []byte) uint32 {
+	if id, ok := m[string(b)]; ok {
+		return id
+	}
+	s := string(b)
+	id := uint32(len(*slice))
+	*slice = append(*slice, s)
+	m[s] = id
 	return id
 }
 
@@ -190,17 +236,33 @@ func (sb *splitBuffer) addRow(r *OTelRow, keyBuf []string) []string {
 	sb.bodyArena = append(sb.bodyArena, r.Body...)
 	bodyLen := uint32(len(r.Body))
 
+	var tmp [10]byte
 	extraOff := uint64(len(sb.extraArena))
 	sb.extraArena = binary.LittleEndian.AppendUint64(sb.extraArena, uint64(r.TimestampTime))
-	sb.extraArena = appendUvarintStr(sb.extraArena, r.TraceId)
-	sb.extraArena = appendUvarintStr(sb.extraArena, r.SpanId)
+	sb.extraArena = appendHexOrRaw(sb.extraArena, r.TraceId)
+	sb.extraArena = appendHexOrRaw(sb.extraArena, r.SpanId)
 	sb.extraArena = append(sb.extraArena, r.TraceFlags)
-	sb.extraArena = appendUvarintStr(sb.extraArena, r.ResourceSchemaUrl)
-	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.ResourceAttributes, keyBuf)
-	sb.extraArena = appendUvarintStr(sb.extraArena, r.ScopeSchemaUrl)
-	sb.extraArena = appendUvarintStr(sb.extraArena, r.ScopeVersion)
-	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.ScopeAttributes, keyBuf)
-	sb.extraArena, keyBuf = appendSortedMap(sb.extraArena, r.LogAttributes, keyBuf)
+
+	rsID := internStr32(sb.resSchemaMap, &sb.resSchemas, r.ResourceSchemaUrl)
+	sb.extraArena = append(sb.extraArena, tmp[:binary.PutUvarint(tmp[:], uint64(rsID))]...)
+
+	sb.mapScratch, keyBuf = appendSortedMap(sb.mapScratch[:0], r.ResourceAttributes, keyBuf)
+	raID := internBytes32(sb.resAttrsMap, &sb.resAttrs, sb.mapScratch)
+	sb.extraArena = append(sb.extraArena, tmp[:binary.PutUvarint(tmp[:], uint64(raID))]...)
+
+	ssID := internStr32(sb.scopeSchemaM, &sb.scopeSchemas, r.ScopeSchemaUrl)
+	sb.extraArena = append(sb.extraArena, tmp[:binary.PutUvarint(tmp[:], uint64(ssID))]...)
+
+	svID := internStr32(sb.scopeVerMap, &sb.scopeVersions, r.ScopeVersion)
+	sb.extraArena = append(sb.extraArena, tmp[:binary.PutUvarint(tmp[:], uint64(svID))]...)
+
+	sb.mapScratch, keyBuf = appendSortedMap(sb.mapScratch[:0], r.ScopeAttributes, keyBuf)
+	saID := internBytes32(sb.scopeAttrsMap, &sb.scopeAttrs, sb.mapScratch)
+	sb.extraArena = append(sb.extraArena, tmp[:binary.PutUvarint(tmp[:], uint64(saID))]...)
+
+	sb.extraArena, keyBuf = appendKeyInternedMap(sb.extraArena, r.LogAttributes, keyBuf, func(k string) uint32 {
+		return internStr32(sb.logAttrKeyMap, &sb.logAttrKeys, k)
+	})
 	extraLen := uint32(uint64(len(sb.extraArena)) - extraOff)
 
 	sb.rows = append(sb.rows, compactRow{
@@ -230,6 +292,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 	footer := ColsFooter{
 		RowCount:         uint32(n),
 		FastBlockRows:    fastBlockRows,
+		DictBlockRows:    dictBlockRows,
 		BodyBlockRows:    bodyBlockRows,
 		SeverityTextDict: sb.sevTexts,
 		ScopeNameDict:    sb.scopes,
@@ -240,9 +303,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		if err != nil {
 			return nil, nil, nil, 0, 0, err
 		}
-		var ebuf bytes.Buffer
-		ebuf.WriteString(extraMagic)
-		extraBytes, err = finishAsset(&ebuf, extraMagic, &struct{ RowCount uint32 }{0})
+		extraBytes, err = writeExtraAsset(sb)
 		return colsBytes, extraBytes, nil, 0, 0, err
 	}
 
@@ -301,11 +362,16 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 	} else {
 		footer.SevTextWidth = 2
 	}
+	if len(footer.ScopeNameDict) <= 256 {
+		footer.ScopeWidth = 1
+	} else {
+		footer.ScopeWidth = 2
+	}
 
 	var scratch []byte
 	var comp []byte
 
-	// 1. Timestamp blocks (delta zig-zag varint + ZSTD).
+	// 1. Timestamp blocks (delta zig-zag varint + ZSTD SpeedBetterCompression).
 	for start := 0; start < n; start += fastBlockRows {
 		end := start + fastBlockRows
 		if end > n {
@@ -331,7 +397,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			k := binary.PutVarint(tmp[:], delta)
 			scratch = append(scratch, tmp[:k]...)
 		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.TsBlocks = append(footer.TsBlocks, BlockRef{
@@ -343,7 +409,6 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 	}
 
 	// 1b. Compact uint16 minute-bucket blocks (offset from BaseMinute, ZSTD).
-	// Falls back to Timestamp blocks at query time if span exceeds 65,535 minutes.
 	minMin := tsToMinute(minTs)
 	maxMin := tsToMinute(maxTs)
 	if minMin >= 0 && maxMin >= minMin && (maxMin-minMin) <= 65535 {
@@ -358,7 +423,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 				off := uint16(tsToMinute(rows[i].Timestamp) - minMin)
 				scratch = binary.LittleEndian.AppendUint16(scratch, off)
 			}
-			comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+			comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 			off := int64(cbuf.Len())
 			cbuf.Write(comp)
 			footer.MinuteBlocks = append(footer.MinuteBlocks, BlockRef{
@@ -368,9 +433,9 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		}
 	}
 
-	// 2. SeverityText dictID blocks.
-	for start := 0; start < n; start += fastBlockRows {
-		end := start + fastBlockRows
+	// 2. SeverityText dictID blocks (large 512K-row blocks + ZSTD SpeedBetterCompression).
+	for start := 0; start < n; start += dictBlockRows {
+		end := start + dictBlockRows
 		if end > n {
 			end = n
 		}
@@ -384,7 +449,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 				scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].SevTextID)
 			}
 		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.SevTextBlocks = append(footer.SevTextBlocks, BlockRef{
@@ -403,7 +468,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		for i := start; i < end; i++ {
 			scratch = append(scratch, rows[i].SeverityNumber)
 		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.SevNumBlocks = append(footer.SevNumBlocks, BlockRef{
@@ -412,17 +477,23 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 4. ScopeName dictID blocks.
-	for start := 0; start < n; start += fastBlockRows {
-		end := start + fastBlockRows
+	// 4. ScopeName dictID blocks (large 512K-row blocks, uint8 when <=256 + ZSTD SpeedBetterCompression).
+	for start := 0; start < n; start += dictBlockRows {
+		end := start + dictBlockRows
 		if end > n {
 			end = n
 		}
 		scratch = scratch[:0]
-		for i := start; i < end; i++ {
-			scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].ScopeID)
+		if footer.ScopeWidth == 1 {
+			for i := start; i < end; i++ {
+				scratch = append(scratch, byte(rows[i].ScopeID))
+			}
+		} else {
+			for i := start; i < end; i++ {
+				scratch = binary.LittleEndian.AppendUint16(scratch, rows[i].ScopeID)
+			}
 		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.ScopeBlocks = append(footer.ScopeBlocks, BlockRef{
@@ -431,7 +502,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 5. Body blocks (512 rows each, length-prefixed UTF-8 + ZSTD).
+	// 5. Body blocks (512 rows each for fast LIMIT 100, length-prefixed UTF-8 + ZSTD SpeedBetterCompression).
 	for start := 0; start < n; start += bodyBlockRows {
 		end := start + bodyBlockRows
 		if end > n {
@@ -445,7 +516,7 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			scratch = append(scratch, tmp[:k]...)
 			scratch = append(scratch, sb.bodyArena[r.BodyOff:r.BodyOff+uint64(r.BodyLen)]...)
 		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.BodyBlocks = append(footer.BodyBlocks, BlockRef{
@@ -459,34 +530,8 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		return nil, nil, nil, 0, 0, err
 	}
 
-	// 6. Lossless extra.tca storing all remaining OTel columns.
-	var ebuf bytes.Buffer
-	ebuf.WriteString(extraMagic)
-	type extraFooter struct {
-		RowCount  uint32     `json:"row_count"`
-		BlockRows uint32     `json:"block_rows"`
-		Blocks    []BlockRef `json:"blocks"`
-	}
-	ef := extraFooter{RowCount: uint32(n), BlockRows: extraBlkRows}
-	for start := 0; start < n; start += extraBlkRows {
-		end := start + extraBlkRows
-		if end > n {
-			end = n
-		}
-		scratch = scratch[:0]
-		for i := start; i < end; i++ {
-			r := &rows[i]
-			scratch = append(scratch, sb.extraArena[r.ExtraOff:r.ExtraOff+uint64(r.ExtraLen)]...)
-		}
-		comp = sharedZEnc.EncodeAll(scratch, comp[:0])
-		off := int64(ebuf.Len())
-		ebuf.Write(comp)
-		ef.Blocks = append(ef.Blocks, BlockRef{
-			Offset: off,
-			Length: int32(len(comp)),
-		})
-	}
-	extraBytes, err = finishAsset(&ebuf, extraMagic, &ef)
+	// 6. Lossless columnar extra.tca storing all 10 remaining OTel columns.
+	extraBytes, err = writeExtraAsset(sb)
 	if err != nil {
 		return nil, nil, nil, 0, 0, err
 	}
@@ -516,6 +561,20 @@ type ColsReader struct {
 	size       int64
 	Footer     ColsFooter
 	serviceMap map[string]ServiceRange
+}
+
+func (r *ColsReader) dictBlockRows() uint32 {
+	if r.Footer.DictBlockRows > 0 {
+		return r.Footer.DictBlockRows
+	}
+	return r.Footer.FastBlockRows
+}
+
+func (r *ColsReader) scopeWidth() uint8 {
+	if r.Footer.ScopeWidth > 0 {
+		return r.Footer.ScopeWidth
+	}
+	return 2
 }
 
 func OpenColsReader(ra io.ReaderAt, size int64) (*ColsReader, error) {
@@ -592,6 +651,12 @@ type ColsQuerySession struct {
 	sevNumPrefetch *colPrefetchBuf
 	scopePrefetch  *colPrefetchBuf
 	bodyPrefetch   *colPrefetchBuf
+	sevTxtFlatBase uint32
+	sevTxtFlatU8   []uint8
+	sevTxtFlatU16  []uint16
+	scopeFlatBase  uint32
+	scopeFlatU8    []uint8
+	scopeFlatU16   []uint16
 	err            error
 }
 
@@ -727,7 +792,22 @@ func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
 	if s.err != nil {
 		return 0, false
 	}
-	blkSize := s.r.Footer.FastBlockRows
+	if s.sevTxtFlatU8 != nil {
+		if docID >= s.sevTxtFlatBase {
+			idx := docID - s.sevTxtFlatBase
+			if int(idx) < len(s.sevTxtFlatU8) {
+				return uint32(s.sevTxtFlatU8[idx]), true
+			}
+		}
+	} else if s.sevTxtFlatU16 != nil {
+		if docID >= s.sevTxtFlatBase {
+			idx := docID - s.sevTxtFlatBase
+			if int(idx) < len(s.sevTxtFlatU16) {
+				return uint32(s.sevTxtFlatU16[idx]), true
+			}
+		}
+	}
+	blkSize := s.r.dictBlockRows()
 	blkIdx := int(docID / blkSize)
 	off := int(docID % blkSize)
 	if s.sevTxtBlocks == nil {
@@ -783,7 +863,22 @@ func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
 	if s.err != nil {
 		return 0, false
 	}
-	blkSize := s.r.Footer.FastBlockRows
+	if s.scopeFlatU8 != nil {
+		if docID >= s.scopeFlatBase {
+			idx := docID - s.scopeFlatBase
+			if int(idx) < len(s.scopeFlatU8) {
+				return uint32(s.scopeFlatU8[idx]), true
+			}
+		}
+	} else if s.scopeFlatU16 != nil {
+		if docID >= s.scopeFlatBase {
+			idx := docID - s.scopeFlatBase
+			if int(idx) < len(s.scopeFlatU16) {
+				return uint32(s.scopeFlatU16[idx]), true
+			}
+		}
+	}
+	blkSize := s.r.dictBlockRows()
 	blkIdx := int(docID / blkSize)
 	off := int(docID % blkSize)
 	if s.scopeBlocks == nil {
@@ -798,8 +893,14 @@ func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
 		}
 		cnt := s.blockRowCount(blkIdx, blkSize)
 		arr = make([]uint16, cnt)
-		for i := 0; i < cnt; i++ {
-			arr[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
+		if s.r.scopeWidth() == 1 {
+			for i := 0; i < cnt; i++ {
+				arr[i] = uint16(raw[i])
+			}
+		} else {
+			for i := 0; i < cnt; i++ {
+				arr[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
+			}
 		}
 		s.scopeBlocks[blkIdx] = arr
 	}
