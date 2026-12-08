@@ -373,13 +373,21 @@ func (s *Server) execGroupBy(
 		if len(q.GroupBy) == 1 {
 			switch q.GroupBy[0] {
 			case "SeverityText":
-				if err := sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
-					return err
-				}
+				wait := startAsyncPrefetch(func() error {
+					return sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+				})
+				defer wait()
 				dict := sp.cols.Footer.SeverityTextDict
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
+					if perr := wait(); perr != nil {
+						sess.err = perr
+						return 0, false
+					}
 					return sess.SeverityTextID(docID)
 				})
+				if perr := wait(); perr != nil && gerr == nil {
+					gerr = perr
+				}
 				if gerr != nil {
 					return gerr
 				}
@@ -396,13 +404,21 @@ func (s *Server) execGroupBy(
 				return nil
 
 			case "ScopeName":
-				if err := sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
-					return err
-				}
+				wait := startAsyncPrefetch(func() error {
+					return sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+				})
+				defer wait()
 				dict := sp.cols.Footer.ScopeNameDict
 				counts, gerr := sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
+					if perr := wait(); perr != nil {
+						sess.err = perr
+						return 0, false
+					}
 					return sess.ScopeNameID(docID)
 				})
+				if perr := wait(); perr != nil && gerr == nil {
+					gerr = perr
+				}
 				if gerr != nil {
 					return gerr
 				}
@@ -419,16 +435,20 @@ func (s *Server) execGroupBy(
 				return nil
 
 			case "minute":
-				if err := sess.PrefetchTimestamp(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
-					return err
-				}
+				wait := startAsyncPrefetch(func() error {
+					return sess.PrefetchMinute(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+				})
+				defer wait()
 				m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
-					ts, ok := sess.Timestamp(docID)
-					if !ok {
+					if perr := wait(); perr != nil {
+						sess.err = perr
 						return 0, false
 					}
-					return uint32((ts / 1_000_000_000) / 60), true
+					return sess.MinuteBucket(docID)
 				})
+				if perr := wait(); perr != nil && gerr == nil {
+					gerr = perr
+				}
 				if gerr != nil {
 					return gerr
 				}
@@ -447,15 +467,18 @@ func (s *Server) execGroupBy(
 		}
 
 		if len(q.GroupBy) == 2 && q.GroupBy[0] == "SeverityText" && q.GroupBy[1] == "ScopeName" {
-			if err := sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
-				return err
-			}
-			if err := sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
-				return err
-			}
+			wait := startAsyncPrefetch(
+				func() error { return sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc) },
+				func() error { return sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc) },
+			)
+			defer wait()
 			sevDict := sp.cols.Footer.SeverityTextDict
 			scopeDict := sp.cols.Footer.ScopeNameDict
 			m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
+				if perr := wait(); perr != nil {
+					sess.err = perr
+					return 0, false
+				}
 				sevID, ok := sess.SeverityTextID(docID)
 				if !ok {
 					return 0, false
@@ -466,6 +489,9 @@ func (s *Server) execGroupBy(
 				}
 				return (sevID << 16) | (scID & 0xFFFF), true
 			})
+			if perr := wait(); perr != nil && gerr == nil {
+				gerr = perr
+			}
 			if gerr != nil {
 				return gerr
 			}
@@ -523,6 +549,150 @@ func (s *Server) execGroupBy(
 	return nil
 }
 
+type recentCandidate struct {
+	splitID string
+	docID   uint32
+	ts      int64
+	hasTs   bool
+}
+
+// materializeRecentRows fetches all winning Body (and SeverityText, plus
+// Timestamp when not already known) blocks across winning splits in parallel,
+// coalescing adjacent/nearby blocks into single Range GETs.
+func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, error) {
+	if len(winners) == 0 {
+		return nil, nil
+	}
+
+	type splitBatch struct {
+		splitID     string
+		cols        *ColsReader
+		sess        *ColsQuerySession
+		bodyBlks    []int
+		sevTxtBlks  []int
+		tsBlks      []int
+		bodySpans   []colPrefetchSpan
+		sevTxtSpans []colPrefetchSpan
+		tsSpans     []colPrefetchSpan
+	}
+
+	batches := make(map[string]*splitBatch, 8)
+	batchList := make([]*splitBatch, 0, 8)
+	for _, w := range winners {
+		b := batches[w.splitID]
+		if b == nil {
+			sp := s.opened[w.splitID]
+			b = &splitBatch{
+				splitID: w.splitID,
+				cols:    sp.cols,
+				sess:    sp.cols.NewQuerySession(),
+			}
+			batches[w.splitID] = b
+			batchList = append(batchList, b)
+		}
+		b.bodyBlks = append(b.bodyBlks, int(w.docID/b.cols.Footer.BodyBlockRows))
+		b.sevTxtBlks = append(b.sevTxtBlks, int(w.docID/b.cols.Footer.FastBlockRows))
+		if !w.hasTs {
+			b.tsBlks = append(b.tsBlks, int(w.docID/b.cols.Footer.FastBlockRows))
+		}
+	}
+
+	type fetchJob struct {
+		cols *ColsReader
+		span *colPrefetchSpan
+	}
+	var jobs []fetchJob
+	for _, b := range batchList {
+		b.bodySpans = buildCoalescedSpans(b.cols.Footer.BodyBlocks, b.bodyBlks, 32<<10)
+		for i := range b.bodySpans {
+			jobs = append(jobs, fetchJob{cols: b.cols, span: &b.bodySpans[i]})
+		}
+		b.sevTxtSpans = buildCoalescedSpans(b.cols.Footer.SevTextBlocks, b.sevTxtBlks, 64<<10)
+		for i := range b.sevTxtSpans {
+			jobs = append(jobs, fetchJob{cols: b.cols, span: &b.sevTxtSpans[i]})
+		}
+		if len(b.tsBlks) > 0 {
+			b.tsSpans = buildCoalescedSpans(b.cols.Footer.TsBlocks, b.tsBlks, 160<<10)
+			for i := range b.tsSpans {
+				jobs = append(jobs, fetchJob{cols: b.cols, span: &b.tsSpans[i]})
+			}
+		}
+	}
+
+	if len(jobs) == 1 {
+		j := jobs[0]
+		if _, err := j.cols.ra.ReadAt(j.span.data, j.span.baseOff); err != nil {
+			return nil, err
+		}
+	} else if len(jobs) > 1 {
+		maxPar := s.concurrency
+		if maxPar < 32 {
+			maxPar = 32
+		}
+		sem := make(chan struct{}, maxPar)
+		var wg sync.WaitGroup
+		errs := make([]error, len(jobs))
+		for i := range jobs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				j := jobs[idx]
+				if _, err := j.cols.ra.ReadAt(j.span.data, j.span.baseOff); err != nil {
+					errs[idx] = err
+				}
+			}(i)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	for _, b := range batchList {
+		if len(b.bodySpans) > 0 {
+			b.sess.bodyPrefetch = &colPrefetchBuf{spans: b.bodySpans}
+		}
+		if len(b.sevTxtSpans) > 0 {
+			b.sess.sevTxtPrefetch = &colPrefetchBuf{spans: b.sevTxtSpans}
+		}
+		if len(b.tsSpans) > 0 {
+			b.sess.tsPrefetch = &colPrefetchBuf{spans: b.tsSpans}
+		}
+	}
+
+	rows := make([]RecentRow, 0, len(winners))
+	for _, w := range winners {
+		b := batches[w.splitID]
+		ts := w.ts
+		if !w.hasTs {
+			var ok bool
+			ts, ok = b.sess.Timestamp(w.docID)
+			if !ok {
+				return nil, b.sess.Err()
+			}
+		}
+		sevID, ok := b.sess.SeverityTextID(w.docID)
+		if !ok {
+			return nil, b.sess.Err()
+		}
+		body, err := b.sess.Body(w.docID)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, RecentRow{
+			Timestamp:    formatUTCTimeNano(ts),
+			ServiceName:  b.cols.ServiceName(w.docID),
+			SeverityText: b.cols.Footer.SeverityTextDict[sevID],
+			Body:         body,
+		})
+	}
+	return rows, nil
+}
+
 func (s *Server) execRecent(
 	ctx context.Context,
 	splits []*objstore.SplitEntry,
@@ -538,13 +708,8 @@ func (s *Server) execRecent(
 	}
 
 	if q.OrderBy == "ts_desc" {
-		type candidate struct {
-			splitID string
-			docID   uint32
-			ts      int64
-		}
 		var mu sync.Mutex
-		var all []candidate
+		var all []recentCandidate
 
 		err := s.splitSet.ForEachSplitParallel(ctx, splits, s.concurrency, func(_ context.Context, e *objstore.SplitEntry) error {
 			sp := s.opened[e.Descriptor.SplitID]
@@ -590,11 +755,37 @@ func (s *Server) execRecent(
 				return nil
 			}
 
+			sliceMinDoc := slices[0].MinDoc
+			sliceMaxDoc := slices[0].MaxDoc
+			for _, sl := range slices[1:] {
+				if sl.MinDoc < sliceMinDoc {
+					sliceMinDoc = sl.MinDoc
+				}
+				if sl.MaxDoc > sliceMaxDoc {
+					sliceMaxDoc = sl.MaxDoc
+				}
+			}
+
 			needSev := q.MinSeverity > 0
+			prefetchFns := []func() error{
+				func() error { return sess.PrefetchTimestampForSlices(slices) },
+			}
+			if needSev {
+				prefetchFns = append(prefetchFns, func() error {
+					return sess.PrefetchSeverityNumber(sliceMinDoc, sliceMaxDoc, true)
+				})
+			}
+			wait := startAsyncPrefetch(prefetchFns...)
+			defer wait()
+
 			minSev := uint8(q.MinSeverity)
 			var filter collections.TextV3DocFilter
 			if hasMinTs || hasMaxTs || needSev {
 				filter = func(docID uint32) bool {
+					if perr := wait(); perr != nil {
+						sess.err = perr
+						return false
+					}
 					if needSev {
 						sev, ok := sess.SeverityNumber(docID)
 						if !ok || sev < minSev {
@@ -618,9 +809,16 @@ func (s *Server) execRecent(
 			}
 
 			topDocs, terr := sp.text.CollectTopKSortedSlices(expr, slices, filter, limit, func(docID uint32) int64 {
+				if perr := wait(); perr != nil {
+					sess.err = perr
+					return 0
+				}
 				ts, _ := sess.Timestamp(docID)
 				return ts
 			})
+			if perr := wait(); perr != nil && terr == nil {
+				terr = perr
+			}
 			if terr != nil {
 				return terr
 			}
@@ -632,7 +830,12 @@ func (s *Server) execRecent(
 			}
 			mu.Lock()
 			for _, td := range topDocs {
-				all = append(all, candidate{splitID: e.Descriptor.SplitID, docID: td.DocID, ts: td.Score})
+				all = append(all, recentCandidate{
+					splitID: e.Descriptor.SplitID,
+					docID:   td.DocID,
+					ts:      td.Score,
+					hasTs:   true,
+				})
 			}
 			mu.Unlock()
 			return nil
@@ -654,39 +857,18 @@ func (s *Server) execRecent(
 			all = all[:limit]
 		}
 
-		// Materialize only the winning <= limit rows.
-		sessions := make(map[string]*ColsQuerySession, len(splits))
-		rows := make([]RecentRow, 0, len(all))
-		for _, c := range all {
-			sp := s.opened[c.splitID]
-			sess := sessions[c.splitID]
-			if sess == nil {
-				sess = sp.cols.NewQuerySession()
-				sessions[c.splitID] = sess
-			}
-			sevID, ok := sess.SeverityTextID(c.docID)
-			if !ok {
-				return sess.Err()
-			}
-			body, err := sess.Body(c.docID)
-			if err != nil {
-				return err
-			}
-			rows = append(rows, RecentRow{
-				Timestamp:    formatUTCTimeNano(c.ts),
-				ServiceName:  sp.cols.ServiceName(c.docID),
-				SeverityText: sp.cols.Footer.SeverityTextDict[sevID],
-				Body:         body,
-			})
+		rows, err := s.materializeRecentRows(all)
+		if err != nil {
+			return err
 		}
 		res.Rows = rows
 		return nil
 	}
 
 	// Unordered LIMIT: scan splits sequentially and stop as soon as limit is reached.
-	rows := make([]RecentRow, 0, limit)
+	winners := make([]recentCandidate, 0, limit)
 	for _, e := range splits {
-		rem := limit - len(rows)
+		rem := limit - len(winners)
 		if rem <= 0 {
 			break
 		}
@@ -696,7 +878,26 @@ func (s *Server) execRecent(
 		if !ok {
 			continue
 		}
+		var wait func() error
+		if opts.Filter != nil && q.MinSeverity > 0 {
+			wait = startAsyncPrefetch(func() error {
+				return sess.PrefetchSeverityNumber(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+			})
+			origFilter := opts.Filter
+			opts.Filter = func(docID uint32) bool {
+				if perr := wait(); perr != nil {
+					sess.err = perr
+					return false
+				}
+				return origFilter(docID)
+			}
+		}
 		docIDs, lerr := sp.text.CollectLimit(expr, opts, rem)
+		if wait != nil {
+			if perr := wait(); perr != nil && lerr == nil {
+				lerr = perr
+			}
+		}
 		if lerr != nil {
 			return lerr
 		}
@@ -704,25 +905,15 @@ func (s *Server) execRecent(
 			return err
 		}
 		for _, docID := range docIDs {
-			ts, ok := sess.Timestamp(docID)
-			if !ok {
-				return sess.Err()
-			}
-			sevID, ok := sess.SeverityTextID(docID)
-			if !ok {
-				return sess.Err()
-			}
-			body, err := sess.Body(docID)
-			if err != nil {
-				return err
-			}
-			rows = append(rows, RecentRow{
-				Timestamp:    formatUTCTimeNano(ts),
-				ServiceName:  sp.cols.ServiceName(docID),
-				SeverityText: sp.cols.Footer.SeverityTextDict[sevID],
-				Body:         body,
+			winners = append(winners, recentCandidate{
+				splitID: e.Descriptor.SplitID,
+				docID:   docID,
 			})
 		}
+	}
+	rows, err := s.materializeRecentRows(winners)
+	if err != nil {
+		return err
 	}
 	res.Rows = rows
 	return nil

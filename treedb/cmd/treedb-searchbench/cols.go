@@ -64,7 +64,9 @@ type ColsFooter struct {
 	Services         []ServiceRange `json:"services"`
 	SeverityTextDict []string       `json:"severity_text_dict"`
 	ScopeNameDict    []string       `json:"scope_name_dict"`
+	BaseMinute       int64          `json:"base_minute,omitempty"`
 	TsBlocks         []BlockRef     `json:"ts_blocks"`
+	MinuteBlocks     []BlockRef     `json:"minute_blocks,omitempty"`
 	SevTextBlocks    []BlockRef     `json:"sev_text_blocks"`
 	SevNumBlocks     []BlockRef     `json:"sev_num_blocks"`
 	ScopeBlocks      []BlockRef     `json:"scope_blocks"`
@@ -215,6 +217,10 @@ func (sb *splitBuffer) addRow(r *OTelRow, keyBuf []string) []string {
 	return keyBuf
 }
 
+func tsToMinute(ts int64) int64 {
+	return (ts / 1_000_000_000) / 60
+}
+
 func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
 	rows := sb.rows
 	n := len(rows)
@@ -334,6 +340,32 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			MinTs:  bMin,
 			MaxTs:  bMax,
 		})
+	}
+
+	// 1b. Compact uint16 minute-bucket blocks (offset from BaseMinute, ZSTD).
+	// Falls back to Timestamp blocks at query time if span exceeds 65,535 minutes.
+	minMin := tsToMinute(minTs)
+	maxMin := tsToMinute(maxTs)
+	if minMin >= 0 && maxMin >= minMin && (maxMin-minMin) <= 65535 {
+		footer.BaseMinute = minMin
+		for start := 0; start < n; start += fastBlockRows {
+			end := start + fastBlockRows
+			if end > n {
+				end = n
+			}
+			scratch = scratch[:0]
+			for i := start; i < end; i++ {
+				off := uint16(tsToMinute(rows[i].Timestamp) - minMin)
+				scratch = binary.LittleEndian.AppendUint16(scratch, off)
+			}
+			comp = sharedZEnc.EncodeAll(scratch, comp[:0])
+			off := int64(cbuf.Len())
+			cbuf.Write(comp)
+			footer.MinuteBlocks = append(footer.MinuteBlocks, BlockRef{
+				Offset: off,
+				Length: int32(len(comp)),
+			})
+		}
 	}
 
 	// 2. SeverityText dictID blocks.
@@ -549,14 +581,17 @@ func (r *ColsReader) ServiceName(docID uint32) string {
 type ColsQuerySession struct {
 	r              *ColsReader
 	tsBlocks       map[int][]int64
+	minuteBlocks   map[int][]uint16
 	sevTxtBlocks   map[int][]uint32
 	sevNumBlocks   map[int][]uint8
 	scopeBlocks    map[int][]uint16
 	bodyBlocks     map[int][]string
 	tsPrefetch     *colPrefetchBuf
+	minutePrefetch *colPrefetchBuf
 	sevTxtPrefetch *colPrefetchBuf
 	sevNumPrefetch *colPrefetchBuf
 	scopePrefetch  *colPrefetchBuf
+	bodyPrefetch   *colPrefetchBuf
 	err            error
 }
 
@@ -641,6 +676,51 @@ func (s *ColsQuerySession) Timestamp(docID uint32) (int64, bool) {
 		return 0, false
 	}
 	return arr[off], true
+}
+
+func (s *ColsQuerySession) MinuteBucket(docID uint32) (uint32, bool) {
+	if s.err != nil {
+		return 0, false
+	}
+	if len(s.r.Footer.MinuteBlocks) == 0 {
+		ts, ok := s.Timestamp(docID)
+		if !ok {
+			return 0, false
+		}
+		return uint32(tsToMinute(ts)), true
+	}
+	blkSize := s.r.Footer.FastBlockRows
+	blkIdx := int(docID / blkSize)
+	off := int(docID % blkSize)
+	if s.minuteBlocks == nil {
+		s.minuteBlocks = make(map[int][]uint16, 4)
+	}
+	arr, ok := s.minuteBlocks[blkIdx]
+	if !ok {
+		if blkIdx >= len(s.r.Footer.MinuteBlocks) {
+			s.err = fmt.Errorf("minute block %d out of range", blkIdx)
+			return 0, false
+		}
+		raw, err := s.readBlockPrefetched(s.minutePrefetch, blkIdx, s.r.Footer.MinuteBlocks[blkIdx])
+		if err != nil {
+			s.err = err
+			return 0, false
+		}
+		cnt := s.blockRowCount(blkIdx, blkSize)
+		if len(raw) < cnt*2 {
+			s.err = errors.New("corrupt minute block")
+			return 0, false
+		}
+		arr = make([]uint16, cnt)
+		for i := 0; i < cnt; i++ {
+			arr[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
+		}
+		s.minuteBlocks[blkIdx] = arr
+	}
+	if off >= len(arr) {
+		return 0, false
+	}
+	return uint32(s.r.Footer.BaseMinute + int64(arr[off])), true
 }
 
 func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
@@ -738,7 +818,7 @@ func (s *ColsQuerySession) Body(docID uint32) (string, error) {
 	}
 	arr, ok := s.bodyBlocks[blkIdx]
 	if !ok {
-		raw, err := s.readBlock(s.r.Footer.BodyBlocks[blkIdx])
+		raw, err := s.readBlockPrefetched(s.bodyPrefetch, blkIdx, s.r.Footer.BodyBlocks[blkIdx])
 		if err != nil {
 			s.err = err
 			return "", err
