@@ -421,6 +421,7 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		StorePositions:    true,
 		CompressLexicon:   true,
 		CompressPositions: true,
+		FooterMinDocFreq:  16,
 	})
 	bodyArena := sb.bodyArena
 	for i := range rows {
