@@ -6,7 +6,7 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de
 	github.com/parquet-go/parquet-go v0.33.0
-	github.com/snissn/gomap v0.6.2-0.20261209190134-7b02b9ef0dca
+	github.com/snissn/gomap v0.6.2-0.20261209230317-c0caf4f04393
 )
 
 require (

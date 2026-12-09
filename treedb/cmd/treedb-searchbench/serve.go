@@ -39,6 +39,9 @@ type Server struct {
 func newServer(storage StorageConfig, concurrency int, forceNoIndex bool) *Server {
 	if concurrency <= 0 {
 		concurrency = runtime.GOMAXPROCS(0)
+		if storage.S3Bucket != "" && concurrency < 64 {
+			concurrency = 64
+		}
 	}
 	return &Server{
 		storage:     storage,

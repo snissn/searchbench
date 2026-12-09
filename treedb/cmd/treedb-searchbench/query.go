@@ -1279,10 +1279,12 @@ func (s *Server) execRecent(
 			return nil
 		}
 
-		// Wave 1: run top 2 newest splits first to establish exact globalFloorTs.
+		// Wave 1: for small time windows (<=8 splits), scan all matching splits
+		// in a single parallel wave to avoid a 2nd sequential S3 RTT (e.g. Q75).
+		// For larger windows, run top 4 newest splits first to establish a tight globalFloorTs.
 		wave1 := len(orderedSplits)
-		if wave1 > 2 {
-			wave1 = 2
+		if wave1 > 8 {
+			wave1 = 4
 		}
 		if err := s.splitSet.ForEachSplitParallel(ctx, orderedSplits[:wave1], s.concurrency, runSplit); err != nil {
 			return err

@@ -441,11 +441,12 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 	if !noIndex {
 		// Build text_v3.tca on Body (zero-copy unsafe.String slice into bodyArena).
 		tw := collections.NewTextV3Writer(collections.TextV3WriterOptions{
-			Analyzer:             collections.TextAnalyzerSplitByNonAlpha,
-			StorePositions:       true,
-			CompressLexiconMinLZ:          true,
-			CompressPositionsChunkedMinLZ: true,
-			FooterMinDocFreq:              16,
+			Analyzer:                    collections.TextAnalyzerSplitByNonAlpha,
+			StorePositions:              true,
+			CompressLexiconMinLZ:        true,
+			BuildLexiconBlockFilter:     true,
+			CompressPositionsBitPack256: true,
+			FooterMinDocFreq:            16,
 		})
 		bodyArena := sb.bodyArena
 		for i := range rows {

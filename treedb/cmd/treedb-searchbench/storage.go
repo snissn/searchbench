@@ -49,8 +49,8 @@ func openStorageBackend(cfg StorageConfig) (objstore.Backend, string, error) {
 		client := &http.Client{
 			Timeout: 120 * time.Second,
 			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 128,
+				MaxIdleConns:        256,
+				MaxIdleConnsPerHost: 256,
 				IdleConnTimeout:     90 * time.Second,
 			},
 		}
