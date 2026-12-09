@@ -68,9 +68,9 @@ func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
 	}
 
 	// Verify every monotonic slice has strictly non-increasing Timestamp and sound MaxScore.
-	slices, monotonic := cr.BuildMonotonicSlices("", false, 0, false, 0)
-	if !monotonic {
-		t.Fatalf("expected monotonic=true when ScopeRuns present")
+	slices, monotonic, sevExact := cr.BuildMonotonicSlices("", false, 0, false, 0, 0)
+	if !monotonic || !sevExact {
+		t.Fatalf("expected monotonic=true sevExact=true when ScopeRuns present and minSeverity=0 (got monotonic=%v sevExact=%v)", monotonic, sevExact)
 	}
 	sess := cr.NewQuerySession()
 	defer sess.Close()
@@ -103,7 +103,7 @@ func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
 
 	// Verify fallback when ScopeRuns is omitted returns monotonic=false and covers all docs.
 	cr.Footer.ScopeRuns = nil
-	slices2, monotonic2 := cr.BuildMonotonicSlices("", false, 0, false, 0)
+	slices2, monotonic2, _ := cr.BuildMonotonicSlices("", false, 0, false, 0, 0)
 	if monotonic2 {
 		t.Fatalf("expected monotonic=false when ScopeRuns omitted")
 	}

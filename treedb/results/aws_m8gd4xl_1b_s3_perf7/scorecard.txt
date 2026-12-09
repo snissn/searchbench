@@ -1,0 +1,117 @@
+=== 1. SEMANTIC PARITY CHECK (57/57) ===
+Perf7 HTTP 200 tries: 513/513
+Perf7 R1 vs Perf6 R1 exact semantic matches: 57/57
+Perf7 R1==R2==R3 exact semantic determinism: 57/57
+
+=== 2. OFFICIAL 5-WAY SCORECARD (57 SHARED QUERIES) ===
+Engine           Cold GM(ms)  Hot GM(ms)  Hippo Cold  Hippo Hot(5w)  Hippo Hot(S3)  #1 Cold #1 Hot(S3)
+TreeDB Perf7           173.2       129.0       1.04x          1.41x          1.15x    49/57      36/57
+Datadog BYOC           515.2       338.2       2.61x          2.97x          2.42x     8/57      20/57
+ClickHouse            1343.4       894.1       6.71x          7.66x          6.23x     0/57       0/57
+OpenSearch            6089.5       265.3      30.18x          2.48x       local-fc     0/57   local-fc
+DuckDB                7768.7      6683.3      38.52x         56.58x         46.06x     0/57       1/57
+
+Perf6 -> Perf7 Cold GM: 176.1 ms -> 173.2 ms (-1.6%, 1.02x faster)
+Perf6 -> Perf7 Hot  GM: 137.2 ms -> 129.0 ms (-6.0%, 1.06x faster)
+Perf6 -> Perf7 Hippo Cold: 1.06x -> 1.04x (Datadog BYOC: 2.63x -> 2.61x)
+Perf6 -> Perf7 #1 Cold Wins: 49/57 -> 49/57
+
+=== 3. PER-CATEGORY GEOMEAN (COLD / HOT ms) ===
+
+Category: count (28 queries)
+  TreeDB Perf7     cold=   182.8 ms  hot=   140.8 ms  hippo_cold=1.09x
+  TreeDB Perf6     cold=   195.0 ms  hot=   147.0 ms  hippo_cold=-
+  Datadog BYOC     cold=   411.7 ms  hot=   243.3 ms  hippo_cold=1.82x
+  ClickHouse       cold=  1541.8 ms  hot=  1074.8 ms  hippo_cold=6.70x
+  OpenSearch       cold=  4955.8 ms  hot=   246.4 ms  hippo_cold=21.38x
+  DuckDB           cold= 12683.5 ms  hot= 11913.6 ms  hippo_cold=54.61x
+
+Category: group_by (13 queries)
+  TreeDB Perf7     cold=   199.3 ms  hot=   185.0 ms  hippo_cold=1.00x
+  TreeDB Perf6     cold=   197.2 ms  hot=   185.4 ms  hippo_cold=-
+  Datadog BYOC     cold=   546.3 ms  hot=   371.2 ms  hippo_cold=2.65x
+  ClickHouse       cold=  1160.4 ms  hot=   819.4 ms  hippo_cold=5.55x
+  OpenSearch       cold=  7347.5 ms  hot=  1195.5 ms  hippo_cold=34.87x
+  DuckDB           cold= 12245.0 ms  hot= 11757.1 ms  hippo_cold=58.08x
+
+Category: recent (16 queries)
+  TreeDB Perf7     cold=   140.6 ms  hot=    82.6 ms  hippo_cold=1.00x
+  TreeDB Perf6     cold=   134.4 ms  hot=    95.2 ms  hippo_cold=-
+  Datadog BYOC     cold=   727.2 ms  hot=   557.9 ms  hippo_cold=4.84x
+  ClickHouse       cold=  1188.9 ms  hot=   695.3 ms  hippo_cold=7.85x
+  OpenSearch       cold=  7496.8 ms  hot=    88.8 ms  hippo_cold=49.09x
+  DuckDB           cold=  2276.3 ms  hot=  1535.8 ms  hippo_cold=14.98x
+
+=== 4. S3 GETS & S3 BYTES (57 QUERIES, COLD) ===
+TreeDB Perf6: gets=10,880  bytes=9,952,266,897 (9.95 GB / 9.27 GiB)
+TreeDB Perf7: gets=11,070  bytes=9,880,337,457 (9.88 GB / 9.20 GiB)
+Delta Perf6->Perf7: gets +1.7%, bytes -0.7%
+
+Baseline S3 requests (from hippo-20261105/s3_requests.json, 57 shared queries cold):
+  Datadog BYOC     cold_gets=26,384  cold_bytes=37.96 GB (35.36 GiB)
+  ClickHouse       cold_gets=64,111  cold_bytes=51.27 GB (47.74 GiB)
+  OpenSearch       cold_gets=10,596  cold_bytes=88.89 GB (82.78 GiB)
+  DuckDB           cold_gets=401,572  cold_bytes=357.43 GB (332.89 GiB)
+
+=== 5. PER-ASSET S3 STORAGE BREAKDOWN ===
+Perf6 Total: 41,026,727,358 B (41.027 GB / 38.209 GiB), 193 objects
+Perf7 Total: 41,026,728,442 B (41.027 GB / 38.209 GiB), 193 objects (+0.00%)
+  cols.tca         Perf6=  8.888 GB ( 8.278 GiB) -> Perf7=  8.888 GB ( 8.278 GiB)  [+0.00%]
+  extra.tca        Perf6= 14.004 GB (13.043 GiB) -> Perf7= 14.004 GB (13.043 GiB)  [+0.00%]
+  splitset.json    Perf6=  0.000 GB ( 0.000 GiB) -> Perf7=  0.000 GB ( 0.000 GiB)  [+0.00%]
+  text_v3.tca      Perf6= 18.134 GB (16.889 GiB) -> Perf7= 18.134 GB (16.889 GiB)  [+0.00%]
+
+=== 6. LOAD METRICS (Perf6 vs Perf7) ===
+Perf6: wall=1:46:16 (6376.0s), CPU=12686.5s (3.524 core-h), peak_RSS=27.91 GiB, swaps=0
+Perf7: wall=1:47:22 (6442.0s), CPU=12841.8s (3.567 core-h), peak_RSS=27.72 GiB, swaps=0
+
+=== 7. AWS COST MODEL ($0.92/hr m8gd.4xl, $0.023/decimal-GB-mo S3, $0.0004/1k GETs) ===
+Engine         Ingest(core-h)  Storage/mo(GB)  1k Search(comp+GET)  Total(1mo+1kQ)
+TreeDB Perf7   $       0.205 $        0.944 $   0.167 ($0.090+$0.078) $        1.316
+TreeDB Perf6   $       0.203 $        0.944 $   0.172 ($0.096+$0.076) $        1.318
+Datadog BYOC   $       0.419 $        1.040 $   0.369 ($0.183+$0.185) $        1.827
+ClickHouse     $       0.149 $        1.435 $   0.959 ($0.509+$0.450) $        2.543
+OpenSearch     $       0.804 $        1.976 $   2.054 ($1.980+$0.074) $        4.834
+DuckDB         $       0.161 $        0.611 $   5.577 ($2.759+$2.818) $        6.348
+  Break-even TreeDB Perf7   vs DuckDB: fixed_diff=$+0.377, save/1kQ=$5.410 -> 70 queries/mo
+  Break-even TreeDB Perf6   vs DuckDB: fixed_diff=$+0.375, save/1kQ=$5.405 -> 69 queries/mo
+  Break-even Datadog BYOC   vs DuckDB: fixed_diff=$+0.687, save/1kQ=$5.208 -> 132 queries/mo
+  Break-even ClickHouse     vs DuckDB: fixed_diff=$+0.812, save/1kQ=$4.618 -> 176 queries/mo
+  Break-even OpenSearch     vs DuckDB: fixed_diff=$+2.008, save/1kQ=$3.523 -> 570 queries/mo
+
+=== 8. TOP PER-QUERY SPEEDUPS & REGRESSIONS (Perf6 -> Perf7 Cold) ===
+Top 12 speedups:
+  Q69:  1493.4ms ->   203.6ms ( 7.33x faster)  GETs:   93 ->   31  [task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)]
+  Q04:   618.4ms ->   321.5ms ( 1.92x faster)  GETs:  256 ->  256  [task=count filter=and freq=hi (AND, 4 tokens)]
+  Q05:   302.4ms ->   204.0ms ( 1.48x faster)  GETs:  512 ->  512  [task=count filter=and freq=lo (AND, 8 tokens)]
+  Q01:     0.9ms ->     0.7ms ( 1.43x faster)  GETs:    0 ->    0  [task=count filter=term freq=hi]
+  Q14:  1052.2ms ->   770.3ms ( 1.37x faster)  GETs:  561 ->  567  [task=count filter=phrase,or freq=hi (phrase OR term)]
+  Q02:     0.9ms ->     0.7ms ( 1.36x faster)  GETs:    0 ->    0  [task=count filter=term freq=lo]
+  Q30:     0.9ms ->     0.7ms ( 1.33x faster)  GETs:    0 ->    0  [task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)]
+  Q15:  1000.3ms ->   857.7ms ( 1.17x faster)  GETs:  561 ->  807  [task=count filter=phrase,and freq=mid (phrase AND term)]
+  Q71:   183.5ms ->   166.6ms ( 1.10x faster)  GETs:   35 ->   35  [task=recent filter=phrase,window freq=mid (recent 'failed to place order')]
+  Q06:   197.5ms ->   180.1ms ( 1.10x faster)  GETs:  128 ->  128  [task=count filter=or freq=hi (OR, 2 tokens)]
+  Q54:   193.7ms ->   177.5ms ( 1.09x faster)  GETs:  128 ->  128  [task=group_by filter=or freq=hi (key=SeverityText, ordered)]
+  Q78:    62.0ms ->    57.3ms ( 1.08x faster)  GETs:    5 ->    5  [task=recent filter=term,window freq=hi (error 6h, NO order by)]
+Top 8 slowest / regressions:
+  Q82:    81.8ms ->   193.9ms ( 2.37x)  GETs:    4 ->    4  [task=recent filter=regexp,window freq=hi (charg.* 6h, NO order by)]
+  Q77:   109.2ms ->   196.7ms ( 1.80x)  GETs:    8 ->    8  [task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)]
+  Q80:    99.6ms ->   170.8ms ( 1.71x)  GETs:    3 ->    3  [task=recent filter=and,window freq=hi (payment charges, NO order by)]
+  Q72:   119.0ms ->   154.0ms ( 1.29x)  GETs:    6 ->    6  [task=recent filter=and,window freq=hi (recent payment charges)]
+  Q79:   265.8ms ->   334.5ms ( 1.26x)  GETs:   10 ->   10  [task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)]
+  Q07:   175.1ms ->   215.9ms ( 1.23x)  GETs:  256 ->  256  [task=count filter=or freq=hi (OR, 4 tokens)]
+  Q74:   115.6ms ->   140.5ms ( 1.22x)  GETs:   25 ->   25  [task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)]
+  Q08:   191.5ms ->   223.9ms ( 1.17x)  GETs:  449 ->  449  [task=count filter=or freq=mid (OR, 8 tokens)]
+
+=== 9. REQUESTED PERF6 -> PERF7 DELTAS (COLD & HOT MEDIAN, GETs, BYTES) ===
+QID     P6 Cold   P7 Cold    ColdD    P6 Hot    P7 Hot     HotD        GETs       Bytes(MB)  Meta
+Q04      618.4ms    321.5ms   -48.0%    415.6ms    241.8ms   -41.8%  256->256   103.9->103.9   task=count filter=and freq=hi (AND, 4 tokens)
+Q11     1012.2ms   1104.0ms    +9.1%    776.0ms    807.8ms    +4.1%  503->503   281.5->281.5   task=count filter=phrase freq=mid (phrase, 4 tokens)
+Q12     1173.0ms   1197.8ms    +2.1%    460.3ms    438.6ms    -4.7% 1088->1088   48.7->48.7    task=count filter=phrase freq=lo (phrase, 8 tokens)
+Q14     1052.2ms    770.3ms   -26.8%   1041.1ms    732.7ms   -29.6%  561->567   314.0->313.8   task=count filter=phrase,or freq=hi (phrase OR term)
+Q15     1000.3ms    857.7ms   -14.3%    968.1ms    806.8ms   -16.7%  561->807   314.0->254.4   task=count filter=phrase,and freq=mid (phrase AND term)
+Q17      262.4ms    261.5ms    -0.4%    254.7ms    254.0ms    -0.3%  128->128    36.8->36.8    task=count filter=regexp freq=hi (ord.*)
+Q18      241.0ms    232.2ms    -3.7%    249.5ms    221.9ms   -11.1%  128->128    18.0->18.0    task=count filter=regexp freq=mid (conn.*)
+Q25      246.6ms    239.2ms    -3.0%    230.7ms    240.4ms    +4.2%  128->128    18.0->18.0    task=count filter=like freq=mid (prefix wildcard conn%)
+Q63     1022.4ms   1100.0ms    +7.6%    793.8ms    784.9ms    -1.1%  503->503   281.5->281.5   task=group_by filter=phrase freq=mid (key=minute)
+Q69     1493.4ms    203.6ms   -86.4%   1318.7ms     80.7ms   -93.9%   93->31     19.6->7.4     task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)

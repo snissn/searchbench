@@ -293,21 +293,58 @@ func buildSplitExecOpts(
 
 	needTsCheck := (hasMinTs && rangeMinTs < minTs) || (hasMaxTs && rangeMaxTs > maxTs)
 	needSevCheck := q.MinSeverity > 0
+	if needSevCheck && cols.Footer.RowCount > 0 {
+		curMin := opts.MinDoc
+		curMax := cols.Footer.RowCount
+		if opts.HasMaxDoc {
+			curMax = opts.MaxDoc
+		}
+		newMin, newMax, exactAll, _, sevOK := cols.tightenRangeBySeverity(curMin, curMax, uint8(q.MinSeverity))
+		if !sevOK {
+			return opts, false
+		}
+		if newMin > 0 || newMax < cols.Footer.RowCount || opts.HasMaxDoc {
+			opts.MinDoc = newMin
+			opts.MaxDoc = newMax
+			opts.HasMaxDoc = true
+		}
+		if exactAll {
+			needSevCheck = false
+		}
+	}
 	fastBlkRows := cols.Footer.FastBlockRows
 
 	if needTsCheck || needSevCheck {
 		minSev := uint8(q.MinSeverity)
+		useSevRuns := needSevCheck && cols.hasSevNumBounds() && len(cols.Footer.SeverityRuns) > 0
+		sevMinNum := cols.Footer.SevTextMinNum
+		sevMaxNum := cols.Footer.SevTextMaxNum
+		checkSev := func(docID uint32) bool {
+			if useSevRuns {
+				sevTextID, ok := sess.SeverityTextID(docID)
+				if !ok {
+					return false
+				}
+				if int(sevTextID) < len(sevMaxNum) {
+					if sevMaxNum[sevTextID] < minSev {
+						return false
+					}
+					if sevMinNum[sevTextID] >= minSev {
+						return true
+					}
+				}
+			}
+			sev, ok := sess.SeverityNumber(docID)
+			return ok && sev >= minSev
+		}
 		opts.Filter = func(docID uint32) bool {
 			if needTsCheck && fastBlkRows > 0 && len(cols.Footer.TsBlocks) > 0 {
 				m := cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 				if m < 0 {
 					return false
 				}
-				if needSevCheck {
-					sev, ok := sess.SeverityNumber(docID)
-					if !ok || sev < minSev {
-						return false
-					}
+				if needSevCheck && !checkSev(docID) {
+					return false
 				}
 				if m == 0 {
 					ts, ok := sess.Timestamp(docID)
@@ -323,11 +360,8 @@ func buildSplitExecOpts(
 				}
 				return true
 			}
-			if needSevCheck {
-				sev, ok := sess.SeverityNumber(docID)
-				if !ok || sev < minSev {
-					return false
-				}
+			if needSevCheck && !checkSev(docID) {
+				return false
 			}
 			if needTsCheck {
 				ts, ok := sess.Timestamp(docID)
@@ -1094,12 +1128,12 @@ func (s *Server) execRecent(
 			sess := sp.cols.NewQuerySession()
 			defer sess.Close()
 
-			slices, monotonic := sp.cols.BuildMonotonicSlices(q.Service, effHasMinTs, effMinTs, hasMaxTs, maxTs)
+			slices, monotonic, sevExactSatisfied := sp.cols.BuildMonotonicSlices(q.Service, effHasMinTs, effMinTs, hasMaxTs, maxTs, uint8(q.MinSeverity))
 			if len(slices) == 0 {
 				return nil
 			}
 
-			needSev := q.MinSeverity > 0
+			needSev := q.MinSeverity > 0 && !sevExactSatisfied
 			prefetchFns := []func() error{
 				func() error { return sess.PrefetchTimestampForSlices(slices) },
 			}
@@ -1319,16 +1353,22 @@ func (s *Server) execRecent(
 		}
 		var wait func() error
 		if opts.Filter != nil && q.MinSeverity > 0 {
-			wait = startAsyncPrefetch(func() error {
-				return sess.PrefetchSeverityNumber(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
-			})
-			origFilter := opts.Filter
-			opts.Filter = func(docID uint32) bool {
-				if perr := wait(); perr != nil {
-					sess.err = perr
-					return false
+			maxDoc := sp.cols.Footer.RowCount
+			if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
+				maxDoc = opts.MaxDoc
+			}
+			if _, _, _, needNumBlocks, _ := sp.cols.tightenRangeBySeverity(opts.MinDoc, maxDoc, uint8(q.MinSeverity)); needNumBlocks {
+				wait = startAsyncPrefetch(func() error {
+					return sess.PrefetchSeverityNumber(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+				})
+				origFilter := opts.Filter
+				opts.Filter = func(docID uint32) bool {
+					if perr := wait(); perr != nil {
+						sess.err = perr
+						return false
+					}
+					return origFilter(docID)
 				}
-				return origFilter(docID)
 			}
 		}
 		docIDs, lerr := sp.text.CollectLimit(expr, opts, rem)

@@ -2299,10 +2299,11 @@ func (s *Server) execRecentNoIndex(
 				effMinTs = floorTs
 			}
 			sp := s.opened[e.Descriptor.SplitID]
-			slices, monotonic := sp.cols.BuildMonotonicSlices(q.Service, effHasMinTs, effMinTs, hasMaxTs, maxTs)
+			slices, monotonic, sevExactSatisfied := sp.cols.BuildMonotonicSlices(q.Service, effHasMinTs, effMinTs, hasMaxTs, maxTs, minSev)
 			if len(slices) == 0 {
 				return nil
 			}
+			splitNeedSev := needSev && !sevExactSatisfied
 			sort.Slice(slices, func(i, j int) bool {
 				if slices[i].MaxScore != slices[j].MaxScore {
 					return slices[i].MaxScore > slices[j].MaxScore
@@ -2410,7 +2411,7 @@ func (s *Server) execRecentNoIndex(
 						if (hasMinTs && ts < minTs) || (hasMaxTs && ts > maxTs) {
 							continue
 						}
-						if needSev {
+						if splitNeedSev {
 							sev, ok := sess.SeverityNumber(docID)
 							if !ok || sev < minSev {
 								continue
@@ -2505,7 +2506,7 @@ func (s *Server) execRecentNoIndex(
 									pos = end
 									continue
 								}
-								if needSev {
+								if splitNeedSev {
 									sev, ok := sess.SeverityNumber(docID)
 									if !ok || sev < minSev {
 										pos = end
@@ -2527,7 +2528,7 @@ func (s *Server) execRecentNoIndex(
 								}
 							} else {
 								if matcher.MatchPrelowered(raw[pos:end], lower[pos:end], hasHigh, &st) {
-									if needSev {
+									if splitNeedSev {
 										sev, ok := sess.SeverityNumber(docID)
 										if !ok || sev < minSev {
 											pos = end

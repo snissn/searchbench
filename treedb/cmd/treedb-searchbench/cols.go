@@ -116,6 +116,8 @@ type ColsFooter struct {
 	BodyCodec        uint8          `json:"body_codec,omitempty"`
 	Services         []ServiceRange `json:"services"`
 	SeverityTextDict []string       `json:"severity_text_dict"`
+	SevTextMinNum    []uint8        `json:"sev_text_min_num,omitempty"`
+	SevTextMaxNum    []uint8        `json:"sev_text_max_num,omitempty"`
 	ScopeNameDict    []string       `json:"scope_name_dict"`
 	BaseMinute       int64          `json:"base_minute,omitempty"`
 	MinuteRuns       []MinuteRun    `json:"minute_runs,omitempty"`
@@ -374,8 +376,30 @@ func writeColsAndExtraWithOpts(sb *splitBuffer, noIndex bool) (colsBytes []byte,
 	svcMinTs := rows[0].Timestamp
 	svcMaxTs := rows[0].Timestamp
 
+	var sevMinNum, sevMaxNum []uint8
+	var sevSeen []bool
+	if len(footer.SeverityTextDict) > 0 {
+		sevMinNum = make([]uint8, len(footer.SeverityTextDict))
+		sevMaxNum = make([]uint8, len(footer.SeverityTextDict))
+		sevSeen = make([]bool, len(footer.SeverityTextDict))
+	}
+
 	for i := 0; i < n; i++ {
 		r := &rows[i]
+		if sevID := int(r.SevTextID); sevID < len(sevSeen) {
+			if !sevSeen[sevID] {
+				sevSeen[sevID] = true
+				sevMinNum[sevID] = r.SeverityNumber
+				sevMaxNum[sevID] = r.SeverityNumber
+			} else {
+				if r.SeverityNumber < sevMinNum[sevID] {
+					sevMinNum[sevID] = r.SeverityNumber
+				}
+				if r.SeverityNumber > sevMaxNum[sevID] {
+					sevMaxNum[sevID] = r.SeverityNumber
+				}
+			}
+		}
 		if r.Timestamp < minTs {
 			minTs = r.Timestamp
 		}
@@ -416,6 +440,8 @@ func writeColsAndExtraWithOpts(sb *splitBuffer, noIndex bool) (colsBytes []byte,
 	services = append(services, lastName)
 	footer.MinTimestamp = minTs
 	footer.MaxTimestamp = maxTs
+	footer.SevTextMinNum = sevMinNum
+	footer.SevTextMaxNum = sevMaxNum
 	if len(footer.SeverityTextDict) <= 256 {
 		footer.SevTextWidth = 1
 	} else {
@@ -870,6 +896,113 @@ func (r *ColsReader) tightenRangeByTsBlocks(minDoc, maxDoc uint32, hasMinTs bool
 	return newMin, newMax, r.Footer.TsBlocks[ovFirst].MaxTs, true, true
 }
 
+func (r *ColsReader) hasSevNumBounds() bool {
+	n := len(r.Footer.SeverityTextDict)
+	return n > 0 && len(r.Footer.SevTextMinNum) == n && len(r.Footer.SevTextMaxNum) == n
+}
+
+// tightenRangeBySeverity narrows [minDoc, maxDoc) using footer SeverityRuns and
+// per-SeverityText [SevTextMinNum, SevTextMaxNum] bounds (0 S3 GETs).
+//   - exactAll: true when every doc in [newMin, newMax) is guaranteed >= minSev.
+//   - needNumBlocks: true when at least one overlapping run spans across minSev
+//     (SevTextMinNum < minSev <= SevTextMaxNum) or severity bounds are absent.
+//   - ok: false when NO doc in [minDoc, maxDoc) can satisfy SeverityNumber >= minSev.
+func (r *ColsReader) tightenRangeBySeverity(minDoc, maxDoc uint32, minSev uint8) (newMin, newMax uint32, exactAll, needNumBlocks, ok bool) {
+	if maxDoc <= minDoc {
+		return 0, 0, true, false, false
+	}
+	if minSev == 0 {
+		return minDoc, maxDoc, true, false, true
+	}
+	if !r.hasSevNumBounds() {
+		return minDoc, maxDoc, false, true, true
+	}
+	sevMin := r.Footer.SevTextMinNum
+	sevMax := r.Footer.SevTextMaxNum
+	runs := r.Footer.SeverityRuns
+	if len(runs) == 0 {
+		anyPossible := false
+		allExact := true
+		for i := range sevMax {
+			if sevMax[i] >= minSev {
+				anyPossible = true
+			}
+			if sevMin[i] < minSev {
+				allExact = false
+			}
+		}
+		if !anyPossible {
+			return 0, 0, true, false, false
+		}
+		if allExact {
+			return minDoc, maxDoc, true, false, true
+		}
+		return minDoc, maxDoc, false, true, true
+	}
+
+	firstRun := 0
+	if len(runs) > 1 && minDoc > 0 {
+		firstRun = sort.Search(len(runs), func(i int) bool {
+			return runs[i].EndDoc > minDoc
+		})
+	}
+	foundMatch := false
+	sawRejectedAfterMatch := false
+	hasInteriorRejected := false
+	for i := firstRun; i < len(runs); i++ {
+		var rStart uint32
+		if i > 0 {
+			rStart = runs[i-1].EndDoc
+		}
+		if rStart >= maxDoc {
+			break
+		}
+		if rStart < minDoc {
+			rStart = minDoc
+		}
+		rEnd := runs[i].EndDoc
+		if rEnd > maxDoc {
+			rEnd = maxDoc
+		}
+		if rEnd <= rStart {
+			continue
+		}
+		id := int(runs[i].DictID)
+		if id >= len(sevMax) {
+			if !foundMatch {
+				foundMatch = true
+				newMin = rStart
+			} else if sawRejectedAfterMatch {
+				hasInteriorRejected = true
+			}
+			newMax = rEnd
+			needNumBlocks = true
+			continue
+		}
+		if sevMax[id] < minSev {
+			if foundMatch {
+				sawRejectedAfterMatch = true
+			}
+			continue
+		}
+		if !foundMatch {
+			foundMatch = true
+			newMin = rStart
+		} else if sawRejectedAfterMatch {
+			hasInteriorRejected = true
+		}
+		newMax = rEnd
+		if sevMin[id] < minSev {
+			needNumBlocks = true
+		}
+	}
+	if !foundMatch {
+		return 0, 0, true, false, false
+	}
+	exactAll = !hasInteriorRejected && !needNumBlocks
+	return newMin, newMax, exactAll, needNumBlocks, true
+}
+
 // BuildMonotonicSlices constructs contiguous docID slices for Timestamp DESC
 // top-K queries.
 //   - For legacy splits (SortMode == ""), each ServiceRange is already strictly
@@ -878,16 +1011,40 @@ func (r *ColsReader) tightenRangeByTsBlocks(minDoc, maxDoc uint32, hasMinTs bool
 //     * If SeverityRuns and ScopeRuns are both present, we intersect
 //       ServiceRange x MinuteRuns x SeverityRuns x ScopeRuns to emit exact
 //       (Service, Minute, Severity, Scope) sub-slices where Timestamp is strictly
-//       non-increasing (monotonic=true), skipping minutes outside [minTs, maxTs].
-//     * If ScopeRuns is absent (fallback), we emit (Service, Minute) slices with
-//       exact minute upper-bound MaxScore and monotonic=false so callers do NOT
-//       early-exit mid-minute.
-func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64) ([]collections.TextV3SortedSlice, bool) {
+//       non-increasing (monotonic=true), skipping minutes outside [minTs, maxTs]
+//       and SeverityRuns where SevTextMaxNum[DictID] < minSeverity.
+//     * If ScopeRuns is absent (fallback), we emit (Service, Minute[, Severity])
+//       slices with exact minute upper-bound MaxScore and monotonic=false so
+//       callers do NOT early-exit mid-minute.
+//   - sevExactSatisfied is true when minSeverity == 0 or every emitted slice is
+//     guaranteed to have SeverityNumber >= minSeverity (allowing callers to skip
+//     PrefetchSeverityNumberForSlices and per-doc SeverityNumber checks).
+func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64, minSeverity uint8) ([]collections.TextV3SortedSlice, bool, bool) {
+	hasSevStats := minSeverity > 0 && r.hasSevNumBounds()
+	sevMinNum := r.Footer.SevTextMinNum
+	sevMaxNum := r.Footer.SevTextMaxNum
+	allSevExact := minSeverity == 0
+	if hasSevStats {
+		anySevPossible := false
+		allSevExact = true
+		for i := range sevMaxNum {
+			if sevMaxNum[i] >= minSeverity {
+				anySevPossible = true
+			}
+			if sevMinNum[i] < minSeverity {
+				allSevExact = false
+			}
+		}
+		if !anySevPossible {
+			return nil, true, true
+		}
+	}
+
 	var candidates []ServiceRange
 	if service != "" {
 		sr, ok := r.ServiceRange(service)
 		if !ok {
-			return nil, true
+			return nil, true, true
 		}
 		candidates = []ServiceRange{sr}
 	} else {
@@ -922,7 +1079,7 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 				HasMaxScore: true,
 			})
 		}
-		return slices, true
+		return slices, true, allSevExact
 	}
 
 	minRuns := r.Footer.MinuteRuns
@@ -930,8 +1087,10 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 	scopeRuns := r.Footer.ScopeRuns
 	baseMin := r.Footer.BaseMinute
 	hasExactSubRuns := len(sevRuns) > 0 && len(scopeRuns) > 0
+	canFilterSevRuns := hasSevStats && len(sevRuns) > 0
 	fastBlkRows := r.Footer.FastBlockRows
 	tsBlocks := r.Footer.TsBlocks
+	sevExactSatisfied := allSevExact || (canFilterSevRuns && len(minRuns) > 0)
 
 	slices := make([]collections.TextV3SortedSlice, 0, len(candidates)*4)
 	for _, sr := range candidates {
@@ -942,6 +1101,9 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 			maxScore := sr.MaxTs
 			if hasMaxTs && maxScore > maxTs {
 				maxScore = maxTs
+			}
+			if !allSevExact {
+				sevExactSatisfied = false
 			}
 			slices = append(slices, collections.TextV3SortedSlice{
 				MinDoc:      sr.MinDoc,
@@ -957,10 +1119,12 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 			return minRuns[i].EndDoc > sr.MinDoc
 		})
 		var si, sci int
-		if hasExactSubRuns {
+		if hasExactSubRuns || canFilterSevRuns {
 			si = sort.Search(len(sevRuns), func(i int) bool {
 				return sevRuns[i].EndDoc > sr.MinDoc
 			})
+		}
+		if hasExactSubRuns {
 			sci = sort.Search(len(scopeRuns), func(i int) bool {
 				return scopeRuns[i].EndDoc > sr.MinDoc
 			})
@@ -1001,6 +1165,45 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 			}
 
 			if !hasExactSubRuns {
+				if canFilterSevRuns {
+					for si < len(sevRuns) && sevRuns[si].EndDoc <= mStart {
+						si++
+					}
+					cur := mStart
+					for cur < mEnd && si < len(sevRuns) {
+						nextEnd := mEnd
+						if sevRuns[si].EndDoc < nextEnd {
+							nextEnd = sevRuns[si].EndDoc
+						}
+						sevID := int(sevRuns[si].DictID)
+						if sevID < len(sevMaxNum) && sevMaxNum[sevID] < minSeverity {
+							cur = nextEnd
+							if sevRuns[si].EndDoc <= cur {
+								si++
+							}
+							continue
+						}
+						if nextEnd > cur {
+							if sevID >= len(sevMinNum) || sevMinNum[sevID] < minSeverity {
+								sevExactSatisfied = false
+							}
+							slices = append(slices, collections.TextV3SortedSlice{
+								MinDoc:      cur,
+								MaxDoc:      nextEnd,
+								MaxScore:    mMaxScore,
+								HasMaxScore: true,
+							})
+						}
+						cur = nextEnd
+						if sevRuns[si].EndDoc <= cur {
+							si++
+						}
+					}
+					continue
+				}
+				if !allSevExact {
+					sevExactSatisfied = false
+				}
 				slices = append(slices, collections.TextV3SortedSlice{
 					MinDoc:      mStart,
 					MaxDoc:      mEnd,
@@ -1020,6 +1223,21 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 
 			cur := mStart
 			for cur < mEnd && si < len(sevRuns) && sci < len(scopeRuns) {
+				sevID := int(sevRuns[si].DictID)
+				if canFilterSevRuns && sevID < len(sevMaxNum) && sevMaxNum[sevID] < minSeverity {
+					skipEnd := mEnd
+					if sevRuns[si].EndDoc < skipEnd {
+						skipEnd = sevRuns[si].EndDoc
+					}
+					cur = skipEnd
+					if sevRuns[si].EndDoc <= cur {
+						si++
+					}
+					for sci < len(scopeRuns) && scopeRuns[sci].EndDoc <= cur {
+						sci++
+					}
+					continue
+				}
 				nextEnd := mEnd
 				if sevRuns[si].EndDoc < nextEnd {
 					nextEnd = sevRuns[si].EndDoc
@@ -1028,6 +1246,9 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 					nextEnd = scopeRuns[sci].EndDoc
 				}
 				if nextEnd > cur {
+					if minSeverity > 0 && (!canFilterSevRuns || sevID >= len(sevMinNum) || sevMinNum[sevID] < minSeverity) {
+						sevExactSatisfied = false
+					}
 					sMax := mMaxScore
 					if fastBlkRows > 0 && len(tsBlocks) > 0 {
 						blk := int(cur / fastBlkRows)
@@ -1052,7 +1273,7 @@ func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs i
 			}
 		}
 	}
-	return slices, hasExactSubRuns && len(minRuns) > 0
+	return slices, hasExactSubRuns && len(minRuns) > 0, sevExactSatisfied
 }
 
 func resolveDictRun(runs []DictRun, docID uint32, cursor *int) (uint32, bool) {
