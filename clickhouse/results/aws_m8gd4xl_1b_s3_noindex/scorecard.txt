@@ -1,0 +1,72 @@
+=== ClickHouse 26.10.2.103 CH_NO_INDEX=on CH_STORAGE=s3 (1B OTel Logs, AWS S3 Standard, m8gd.4xlarge us-east-1) ===
+Protocol: MergeTree ORDER BY (ServiceName, Timestamp), ZSTD(1) columns, NO text_idx, 4 settled active parts, 1 full 3-try round x 57 shared queries (with Q10-Q26 cleanly re-run), stop + drop_caches + start before every query, CH_DATA_CACHES=off, 60s timeout
+Tries OK: 171/171 | Timeouts: 0 | Errors: 0
+S3 Storage (post-GC): 43,877,149,964 bytes = 43.877 decimal GB (40.864 GiB), 432 objects (system.parts active: 43,862,775,478 bytes = 43.863 GB)
+S3 Monthly Storage ($0.023/GB-mo): $1.009/mo (2.02x more expensive than TreeDB --no-index V2 $0.500/mo)
+Load + Merge Settle: wall=51:00.10 (incl 180s quiet wait; merges settled after 2563s -> 4 parts) | CPU=10345.33s (2.874 core-hr, ingest=$0.165)
+
+Query Cold Geomean (57q, 1 round): 5698.9 ms  (TreeDB --no-index V2 4521.3 ms -> 1.26x faster!)
+Query Hot  Geomean (57q, 1 round): 5146.2 ms  (TreeDB --no-index V2 4460.6 ms -> 1.15x faster!)
+  count      (28q): cold GM= 15326.8 ms | hot GM= 15020.2 ms
+  group_by   (13q): cold GM= 16629.6 ms | hot GM= 16508.6 ms
+  recent     (16q): cold GM=   422.7 ms | hot GM=   306.3 ms
+1k Search Compute Cost ($0.92/hr m8gd.4xl, excl S3 GETs): $3.045 (avg cold=11.92s/q)
+
+Per-Query Results (1 round, 3 tries):
+  Q01  count    cold= 15855.0ms  hot= 12898.0ms  rc=0  timeout=False
+  Q02  count    cold= 13359.0ms  hot= 12886.5ms  rc=0  timeout=False
+  Q03  count    cold= 17138.0ms  hot= 17405.0ms  rc=0  timeout=False
+  Q04  count    cold= 17165.0ms  hot= 16996.0ms  rc=0  timeout=False
+  Q05  count    cold= 16961.0ms  hot= 16790.0ms  rc=0  timeout=False
+  Q06  count    cold= 15533.0ms  hot= 15596.5ms  rc=0  timeout=False
+  Q07  count    cold= 16442.0ms  hot= 16475.5ms  rc=0  timeout=False
+  Q08  count    cold= 16637.0ms  hot= 17024.5ms  rc=0  timeout=False
+  Q09  count    cold= 38146.0ms  hot= 38673.5ms  rc=0  timeout=False
+  Q10  count    cold= 14648.0ms  hot= 14482.5ms  rc=0  timeout=False
+  Q11  count    cold= 14937.0ms  hot= 14843.5ms  rc=0  timeout=False
+  Q12  count    cold= 14279.0ms  hot= 14253.0ms  rc=0  timeout=False
+  Q14  count    cold= 15843.0ms  hot= 15939.5ms  rc=0  timeout=False
+  Q15  count    cold= 15704.0ms  hot= 15303.0ms  rc=0  timeout=False
+  Q16  count    cold= 13902.0ms  hot= 14700.0ms  rc=0  timeout=False
+  Q17  count    cold= 14312.0ms  hot= 14194.5ms  rc=0  timeout=False
+  Q18  count    cold= 13469.0ms  hot= 12835.5ms  rc=0  timeout=False
+  Q19  count    cold= 13171.0ms  hot= 13199.5ms  rc=0  timeout=False
+  Q20  count    cold= 13030.0ms  hot= 12687.0ms  rc=0  timeout=False
+  Q21  count    cold= 13599.0ms  hot= 13452.5ms  rc=0  timeout=False
+  Q25  count    cold= 11711.0ms  hot= 11656.5ms  rc=0  timeout=False
+  Q26  count    cold= 14821.0ms  hot= 14755.0ms  rc=0  timeout=False
+  Q27  count    cold= 14047.0ms  hot= 12490.0ms  rc=0  timeout=False
+  Q28  count    cold= 12769.0ms  hot= 12547.0ms  rc=0  timeout=False
+  Q29  count    cold= 16712.0ms  hot= 16276.5ms  rc=0  timeout=False
+  Q30  count    cold= 19917.0ms  hot= 19220.0ms  rc=0  timeout=False
+  Q31  count    cold=  7071.0ms  hot=  6635.5ms  rc=0  timeout=False
+  Q32  count    cold= 25540.0ms  hot= 25113.5ms  rc=0  timeout=False
+  Q54  group_by cold= 19390.0ms  hot= 19281.0ms  rc=0  timeout=False
+  Q55  group_by cold= 13660.0ms  hot= 13602.5ms  rc=0  timeout=False
+  Q56  group_by cold= 17721.0ms  hot= 18619.0ms  rc=0  timeout=False
+  Q57  group_by cold= 20519.0ms  hot= 20290.0ms  rc=0  timeout=False
+  Q58  group_by cold= 15881.0ms  hot= 15739.5ms  rc=0  timeout=False
+  Q60  group_by cold= 19436.0ms  hot= 19356.5ms  rc=0  timeout=False
+  Q61  group_by cold= 18171.0ms  hot= 17267.5ms  rc=0  timeout=False
+  Q62  group_by cold= 18886.0ms  hot= 18927.0ms  rc=0  timeout=False
+  Q63  group_by cold= 17810.0ms  hot= 18019.5ms  rc=0  timeout=False
+  Q64  group_by cold= 20145.0ms  hot= 19869.5ms  rc=0  timeout=False
+  Q65  group_by cold= 17168.0ms  hot= 17014.5ms  rc=0  timeout=False
+  Q66  group_by cold=  5685.0ms  hot=  5431.0ms  rc=0  timeout=False
+  Q67  group_by cold= 20822.0ms  hot= 20724.0ms  rc=0  timeout=False
+  Q68  recent   cold=   392.0ms  hot=   289.5ms  rc=0  timeout=False
+  Q69  recent   cold=   823.0ms  hot=   509.0ms  rc=0  timeout=False
+  Q70  recent   cold=   584.0ms  hot=   433.0ms  rc=0  timeout=False
+  Q71  recent   cold=   605.0ms  hot=   545.5ms  rc=0  timeout=False
+  Q72  recent   cold=   372.0ms  hot=   246.5ms  rc=0  timeout=False
+  Q73  recent   cold=   356.0ms  hot=   212.0ms  rc=0  timeout=False
+  Q74  recent   cold=   747.0ms  hot=   602.5ms  rc=0  timeout=False
+  Q75  recent   cold=   521.0ms  hot=   444.5ms  rc=0  timeout=False
+  Q76  recent   cold=   310.0ms  hot=   223.0ms  rc=0  timeout=False
+  Q77  recent   cold=   355.0ms  hot=   188.5ms  rc=0  timeout=False
+  Q78  recent   cold=   251.0ms  hot=   182.5ms  rc=0  timeout=False
+  Q79  recent   cold=   423.0ms  hot=   228.0ms  rc=0  timeout=False
+  Q80  recent   cold=   303.0ms  hot=   338.5ms  rc=0  timeout=False
+  Q81  recent   cold=   339.0ms  hot=   246.0ms  rc=0  timeout=False
+  Q82  recent   cold=   343.0ms  hot=   235.0ms  rc=0  timeout=False
+  Q83  recent   cold=   429.0ms  hot=   359.5ms  rc=0  timeout=False
