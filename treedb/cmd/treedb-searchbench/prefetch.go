@@ -374,10 +374,43 @@ func collectSlicePrefetchBlocks(rowCount, blkSize uint32, blocks []BlockRef, sli
 	if blkSize == 0 || numBlocks == 0 || rowCount == 0 || len(slices) == 0 {
 		return nil
 	}
-	blks := make([]int, 0, len(slices)*2)
-	for _, sl := range slices {
+	// Visit slices in MaxScore DESC order so top-minute TsBlocks are always
+	// prefetched first, and cap total split prefetch bytes to avoid eagerly
+	// fetching older minutes that CollectTopKSortedSlices skips.
+	ordered := slices
+	if len(slices) > 1 {
+		ordered = make([]collections.TextV3SortedSlice, len(slices))
+		copy(ordered, slices)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].MaxScore != ordered[j].MaxScore {
+				return ordered[i].MaxScore > ordered[j].MaxScore
+			}
+			return ordered[i].MinDoc < ordered[j].MinDoc
+		})
+	}
+	maxSplitBytes := maxSliceBulkBytes * 2 // 4 MiB cap per split (lazy fallback handles older minutes)
+	seen := make(map[int]struct{}, 32)
+	blks := make([]int, 0, 32)
+	var totalBytes int64
+	addBlk := func(b int) {
+		if _, ok := seen[b]; ok {
+			return
+		}
+		seen[b] = struct{}{}
+		blks = append(blks, b)
+		totalBytes += int64(blocks[b].Length)
+	}
+	var topScore int64
+	if ordered[0].HasMaxScore {
+		topScore = ordered[0].MaxScore
+	}
+	for _, sl := range ordered {
 		if sl.MaxDoc <= sl.MinDoc || sl.MinDoc >= rowCount {
 			continue
+		}
+		// Always include all slices in the top minute; stop once split budget is reached for older minutes.
+		if totalBytes >= maxSplitBytes && (!sl.HasMaxScore || sl.MaxScore < topScore) {
+			break
 		}
 		lastDoc := sl.MaxDoc - 1
 		if lastDoc >= rowCount {
@@ -392,14 +425,14 @@ func collectSlicePrefetchBlocks(rowCount, blkSize uint32, blocks []BlockRef, sli
 			lastBlk = numBlocks - 1
 		}
 		spanBytes := blocks[lastBlk].Offset + int64(blocks[lastBlk].Length) - blocks[headBlk].Offset
-		if spanBytes > 0 && spanBytes <= maxSliceBulkBytes {
+		if spanBytes > 0 && spanBytes <= maxSliceBulkBytes && totalBytes+spanBytes <= maxSplitBytes {
 			for b := headBlk; b <= lastBlk; b++ {
-				blks = append(blks, b)
+				addBlk(b)
 			}
 		} else {
-			blks = append(blks, headBlk)
-			if headBlk+1 <= lastBlk {
-				blks = append(blks, headBlk+1)
+			addBlk(headBlk)
+			if headBlk+1 <= lastBlk && totalBytes < maxSplitBytes {
+				addBlk(headBlk + 1)
 			}
 		}
 	}
@@ -455,6 +488,9 @@ func (s *ColsQuerySession) PrefetchMinute(minDoc, maxDoc uint32, hasMaxDoc bool)
 }
 
 func (s *ColsQuerySession) PrefetchSeverityText(minDoc, maxDoc uint32, hasMaxDoc bool) error {
+	if len(s.r.Footer.SeverityRuns) > 0 {
+		return nil
+	}
 	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
 		s.r, s.r.Footer.SevTextBlocks, s.r.dictBlockRows(), s.r.Footer.SevTextWidth, s.r.Footer.SevTextCodec,
 		minDoc, maxDoc, hasMaxDoc,
@@ -484,6 +520,9 @@ func (s *ColsQuerySession) PrefetchSeverityNumber(minDoc, maxDoc uint32, hasMaxD
 }
 
 func (s *ColsQuerySession) PrefetchScopeName(minDoc, maxDoc uint32, hasMaxDoc bool) error {
+	if len(s.r.Footer.ScopeRuns) > 0 {
+		return nil
+	}
 	baseDoc, flat8, flat16, err := prefetchDictColumnFlat(
 		s.r, s.r.Footer.ScopeBlocks, s.r.dictBlockRows(), s.r.scopeWidth(), s.r.Footer.ScopeCodec,
 		minDoc, maxDoc, hasMaxDoc,

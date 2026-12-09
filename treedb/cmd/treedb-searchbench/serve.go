@@ -18,28 +18,32 @@ import (
 )
 
 type openedSplit struct {
-	entry *objstore.SplitEntry
-	text  *collections.TextV3Reader
-	cols  *ColsReader
+	entry   *objstore.SplitEntry
+	text    *collections.TextV3Reader
+	cols    *ColsReader
+	noIndex bool
 }
 
 type Server struct {
 	storage     StorageConfig
 	concurrency int
+	forceNoIdx  bool
 
 	mu       sync.RWMutex
 	splitSet *objstore.SplitSetHandle
 	opened   map[string]*openedSplit
 	loaded   bool
+	noIndex  bool
 }
 
-func newServer(storage StorageConfig, concurrency int) *Server {
+func newServer(storage StorageConfig, concurrency int, forceNoIndex bool) *Server {
 	if concurrency <= 0 {
 		concurrency = runtime.GOMAXPROCS(0)
 	}
 	return &Server{
 		storage:     storage,
 		concurrency: concurrency,
+		forceNoIdx:  forceNoIndex,
 		opened:      make(map[string]*openedSplit),
 	}
 }
@@ -65,15 +69,14 @@ func (s *Server) reload(ctx context.Context) error {
 	opened := make(map[string]*openedSplit, len(splits))
 	var om sync.Mutex
 
+	anyNoIndex := s.forceNoIdx
 	err = handle.ForEachSplitParallel(ctx, splits, s.concurrency, func(_ context.Context, e *objstore.SplitEntry) error {
-		textRA, ok := e.AssetReader("text_v3.tca")
-		if !ok {
-			return fmt.Errorf("split %s missing text_v3.tca asset", e.Descriptor.SplitID)
-		}
 		colsRA, ok := e.AssetReader("cols.tca")
 		if !ok {
 			return fmt.Errorf("split %s missing cols.tca asset", e.Descriptor.SplitID)
 		}
+		textRA, hasText := e.AssetReader("text_v3.tca")
+		splitNoIdx := s.forceNoIdx || !hasText || e.Descriptor.CustomMeta["no_index"] == "true"
 		var textSize, colsSize int64
 		for _, a := range e.Descriptor.Assets {
 			switch a.Path {
@@ -83,19 +86,27 @@ func (s *Server) reload(ctx context.Context) error {
 				colsSize = a.Bytes
 			}
 		}
-		tr, err := collections.OpenTextV3Reader(textRA, textSize)
-		if err != nil {
-			return fmt.Errorf("split %s open text_v3.tca: %w", e.Descriptor.SplitID, err)
+		var tr *collections.TextV3Reader
+		if !splitNoIdx {
+			var err error
+			tr, err = collections.OpenTextV3Reader(textRA, textSize)
+			if err != nil {
+				return fmt.Errorf("split %s open text_v3.tca: %w", e.Descriptor.SplitID, err)
+			}
 		}
 		cr, err := OpenColsReader(colsRA, colsSize)
 		if err != nil {
 			return fmt.Errorf("split %s open cols.tca: %w", e.Descriptor.SplitID, err)
 		}
 		om.Lock()
+		if splitNoIdx {
+			anyNoIndex = true
+		}
 		opened[e.Descriptor.SplitID] = &openedSplit{
-			entry: e,
-			text:  tr,
-			cols:  cr,
+			entry:   e,
+			text:    tr,
+			cols:    cr,
+			noIndex: splitNoIdx,
 		}
 		om.Unlock()
 		return nil
@@ -113,13 +124,14 @@ func (s *Server) reload(ctx context.Context) error {
 	s.splitSet = handle
 	s.opened = opened
 	s.loaded = true
+	s.noIndex = anyNoIndex
 	s.mu.Unlock()
 
 	if old != nil {
 		_ = old.Close()
 	}
-	fmt.Fprintf(os.Stderr, "[serve] loaded splitset=%s splits=%d rows=%d bytes=%d (DisableDataCache=true)\n",
-		handle.Manifest.SetID, len(splits), handle.Manifest.TotalRows, handle.Manifest.TotalBytes)
+	fmt.Fprintf(os.Stderr, "[serve] loaded splitset=%s splits=%d rows=%d bytes=%d no_index=%v (DisableDataCache=true)\n",
+		handle.Manifest.SetID, len(splits), handle.Manifest.TotalRows, handle.Manifest.TotalBytes, anyNoIndex)
 	return nil
 }
 
@@ -135,8 +147,8 @@ func (s *Server) close() {
 	}
 }
 
-func runServe(ctx context.Context, listenAddr string, storage StorageConfig, concurrency int) error {
-	srv := newServer(storage, concurrency)
+func runServe(ctx context.Context, listenAddr string, storage StorageConfig, concurrency int, forceNoIndex bool) error {
+	srv := newServer(storage, concurrency, forceNoIndex)
 	if err := srv.reload(ctx); err != nil {
 		if errors.Is(err, objstore.ErrNotFound) || os.IsNotExist(err) {
 			fmt.Fprintf(os.Stderr, "[serve] no splitset yet (waiting for load + /reload)\n")
@@ -160,6 +172,7 @@ func runServe(ctx context.Context, listenAddr string, storage StorageConfig, con
 	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
 		srv.mu.RLock()
 		loaded := srv.loaded
+		noIdx := srv.noIndex
 		var setID string
 		var totalRows uint64
 		var totalBytes int64
@@ -176,6 +189,7 @@ func runServe(ctx context.Context, listenAddr string, storage StorageConfig, con
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"version":      appVersion,
 			"loaded":       loaded,
+			"no_index":     noIdx,
 			"set_id":       setID,
 			"total_rows":   totalRows,
 			"total_bytes":  totalBytes,

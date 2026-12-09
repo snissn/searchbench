@@ -24,6 +24,7 @@ type LoadConfig struct {
 	InputDir string
 	Splits   int
 	Workers  int
+	NoIndex  bool
 	Storage  StorageConfig
 }
 
@@ -249,7 +250,7 @@ func runLoad(ctx context.Context, cfg LoadConfig) error {
 					continue
 				}
 				readDur := time.Since(tRead)
-				desc, err := buildAndPublishSplit(ctx, backend, prefix, job.idx, sb, readDur)
+				desc, err := buildAndPublishSplit(ctx, backend, prefix, job.idx, sb, readDur, cfg.NoIndex)
 				sb = nil
 				debug.FreeOSMemory()
 				if err != nil {
@@ -384,7 +385,22 @@ func readSplitWork(job splitWork, readBuf []OTelRow, keyBuf *[]string) (*splitBu
 	return sb, nil
 }
 
-func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePrefix string, idx int, sb *splitBuffer, readDur time.Duration) (objstore.SplitDescriptor, error) {
+func buildLexRank(dict []string) []uint16 {
+	order := make([]int, len(dict))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return dict[order[i]] < dict[order[j]]
+	})
+	rank := make([]uint16, len(dict))
+	for r, id := range order {
+		rank[id] = uint16(r)
+	}
+	return rank
+}
+
+func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePrefix string, idx int, sb *splitBuffer, readDur time.Duration, noIndex bool) (objstore.SplitDescriptor, error) {
 	t0 := time.Now()
 	splitID := fmt.Sprintf("split-%04d", idx)
 	splitPrefix := "splits/" + splitID
@@ -393,18 +409,11 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		fullSplitPrefix = strings.Trim(basePrefix, "/") + "/" + splitPrefix
 	}
 
-	// Precompute lexicographic rank of ServiceID for integer-only sorting.
-	svcOrder := make([]int, len(sb.services))
-	for i := range svcOrder {
-		svcOrder[i] = i
-	}
-	sort.Slice(svcOrder, func(i, j int) bool {
-		return sb.services[svcOrder[i]] < sb.services[svcOrder[j]]
-	})
-	svcRank := make([]uint16, len(sb.services))
-	for rank, id := range svcOrder {
-		svcRank[id] = uint16(rank)
-	}
+	// Precompute lexicographic ranks for integer-only clustered sorting:
+	// (ServiceName, minute DESC, SeverityText, ScopeName, Timestamp DESC).
+	svcRank := buildLexRank(sb.services)
+	sevRank := buildLexRank(sb.sevTexts)
+	scopeRank := buildLexRank(sb.scopes)
 
 	rows := sb.rows
 	sort.Slice(rows, func(i, j int) bool {
@@ -412,44 +421,62 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		if ri != rj {
 			return ri < rj
 		}
+		mi, mj := tsToMinute(rows[i].Timestamp), tsToMinute(rows[j].Timestamp)
+		if mi != mj {
+			return mi > mj
+		}
+		si, sj := sevRank[rows[i].SevTextID], sevRank[rows[j].SevTextID]
+		if si != sj {
+			return si < sj
+		}
+		sci, scj := scopeRank[rows[i].ScopeID], scopeRank[rows[j].ScopeID]
+		if sci != scj {
+			return sci < scj
+		}
 		return rows[i].Timestamp > rows[j].Timestamp
 	})
 
-	// Build text_v3.tca on Body (zero-copy unsafe.String slice into bodyArena).
-	tw := collections.NewTextV3Writer(collections.TextV3WriterOptions{
-		Analyzer:               collections.TextAnalyzerSplitByNonAlpha,
-		StorePositions:         true,
-		CompressLexiconMinLZ: true,
-		CompressPositions:    true,
-		FooterMinDocFreq:       16,
-	})
-	bodyArena := sb.bodyArena
-	for i := range rows {
-		r := &rows[i]
-		var bodyStr string
-		if r.BodyLen > 0 {
-			b := bodyArena[r.BodyOff : r.BodyOff+uint64(r.BodyLen)]
-			bodyStr = unsafe.String(unsafe.SliceData(b), len(b))
+	var assets []objstore.RemoteObjectRef
+	var textBytesLen int64
+	if !noIndex {
+		// Build text_v3.tca on Body (zero-copy unsafe.String slice into bodyArena).
+		tw := collections.NewTextV3Writer(collections.TextV3WriterOptions{
+			Analyzer:             collections.TextAnalyzerSplitByNonAlpha,
+			StorePositions:       true,
+			CompressLexiconMinLZ:          true,
+			CompressPositionsChunkedMinLZ: true,
+			FooterMinDocFreq:              16,
+		})
+		bodyArena := sb.bodyArena
+		for i := range rows {
+			r := &rows[i]
+			var bodyStr string
+			if r.BodyLen > 0 {
+				b := bodyArena[r.BodyOff : r.BodyOff+uint64(r.BodyLen)]
+				bodyStr = unsafe.String(unsafe.SliceData(b), len(b))
+			}
+			if err := tw.AddDocument(uint32(i), bodyStr); err != nil {
+				return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 AddDocument(%d): %w", splitID, i, err)
+			}
 		}
-		if err := tw.AddDocument(uint32(i), bodyStr); err != nil {
-			return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 AddDocument(%d): %w", splitID, i, err)
+		var textBuf bytes.Buffer
+		if _, err := tw.WriteTo(&textBuf); err != nil {
+			return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 WriteTo: %w", splitID, err)
 		}
+		textBytes := textBuf.Bytes()
+		tw = nil
+		textRef, err := putAsset(ctx, backend, fullSplitPrefix, "text_v3.tca", textBytes)
+		textBytes = nil
+		textBuf = bytes.Buffer{}
+		if err != nil {
+			return objstore.SplitDescriptor{}, err
+		}
+		textBytesLen = textRef.Bytes
+		assets = append(assets, textRef)
+		runtime.GC()
 	}
-	var textBuf bytes.Buffer
-	if _, err := tw.WriteTo(&textBuf); err != nil {
-		return objstore.SplitDescriptor{}, fmt.Errorf("%s text_v3 WriteTo: %w", splitID, err)
-	}
-	textBytes := textBuf.Bytes()
-	tw = nil
-	textRef, err := putAsset(ctx, backend, fullSplitPrefix, "text_v3.tca", textBytes)
-	textBytes = nil
-	textBuf = bytes.Buffer{}
-	if err != nil {
-		return objstore.SplitDescriptor{}, err
-	}
-	runtime.GC()
 
-	colsBytes, extraBytes, services, minTs, maxTs, err := writeColsAndExtra(sb)
+	colsBytes, extraBytes, services, minTs, maxTs, err := writeColsAndExtraWithOpts(sb, noIndex)
 	if err != nil {
 		return objstore.SplitDescriptor{}, fmt.Errorf("%s writeColsAndExtra: %w", splitID, err)
 	}
@@ -463,11 +490,17 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 	if err != nil {
 		return objstore.SplitDescriptor{}, err
 	}
+	assets = append(assets, colsRef, extraRef)
 
-	totalBytes := textRef.Bytes + colsRef.Bytes + extraRef.Bytes
-	fmt.Fprintf(os.Stderr, "[load] %s rows=%d read=%.2fs build=%.2fs text=%.2fMB cols=%.2fMB extra=%.2fMB total=%.2fMB\n",
-		splitID, len(rows), readDur.Seconds(), time.Since(t0).Seconds(),
-		float64(textRef.Bytes)/(1024*1024),
+	var customMeta map[string]string
+	if noIndex {
+		customMeta = map[string]string{"no_index": "true"}
+	}
+
+	totalBytes := textBytesLen + colsRef.Bytes + extraRef.Bytes
+	fmt.Fprintf(os.Stderr, "[load] %s rows=%d no_index=%v read=%.2fs build=%.2fs text=%.2fMB cols=%.2fMB extra=%.2fMB total=%.2fMB\n",
+		splitID, len(rows), noIndex, readDur.Seconds(), time.Since(t0).Seconds(),
+		float64(textBytesLen)/(1024*1024),
 		float64(colsRef.Bytes)/(1024*1024),
 		float64(extraRef.Bytes)/(1024*1024),
 		float64(totalBytes)/(1024*1024))
@@ -480,6 +513,7 @@ func buildAndPublishSplit(ctx context.Context, backend objstore.Backend, basePre
 		MaxTimestamp: maxTs,
 		Services:     services,
 		TotalBytes:   totalBytes,
-		Assets:       []objstore.RemoteObjectRef{textRef, colsRef, extraRef},
+		Assets:       assets,
+		CustomMeta:   customMeta,
 	}, nil
 }

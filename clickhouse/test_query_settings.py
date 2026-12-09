@@ -71,5 +71,28 @@ class QuerySettingsTests(unittest.TestCase):
         self.assertEqual(argv, [])
 
 
+
+    def test_no_index_rewrites_body_to_lower(self):
+        q = ("SELECT count() FROM otel_logs a JOIN otel_logs b ON a.TraceId = b.TraceId "
+             "WHERE hasToken(Body, 'error') AND hasAllTokens(a.Body, ['failed']) "
+             "AND hasAnyTokens(Body, ['x']) AND matchPhrase(a.Body, 'place order')")
+        result, argv = self.run_query(CH_NO_INDEX="on")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        res2 = subprocess.run(["bash", str(self.root / "query")], input=q,
+                              env=dict(self.env, CH_NO_INDEX="on"), text=True, capture_output=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        sent = self.calls.read_text().splitlines()[-1]
+        self.assertIn("hasToken(lower(Body),", sent)
+        self.assertIn("hasAllTokens(lower(a.Body),", sent)
+        self.assertIn("hasAnyTokens(lower(Body),", sent)
+        self.assertIn("matchPhrase(lower(a.Body),", sent)
+        res3 = subprocess.run(["bash", str(self.root / "query")], input=q,
+                              env=dict(self.env, CH_NO_INDEX="off"), text=True, capture_output=True)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        sent_off = self.calls.read_text().splitlines()[-1]
+        self.assertIn("hasToken(Body,", sent_off)
+        self.assertNotIn("lower(Body)", sent_off)
+
+
 if __name__ == "__main__":
     unittest.main()

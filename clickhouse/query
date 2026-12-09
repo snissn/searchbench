@@ -63,11 +63,25 @@ if (( ${#extra_settings[@]} )); then
     cache_settings=(${kept[@]+"${kept[@]}"})
 fi
 
+: "${CH_NO_INDEX:=off}"
+case "$CH_NO_INDEX" in
+    off|on) ;;
+    *) echo "CH_NO_INDEX must be on or off, got: $CH_NO_INDEX" >&2; exit 2 ;;
+esac
+
 query=$(cat)
 
 if [[ "$query" == UNSUPPORTED:* ]]; then
     echo "skipping unsupported query: ${query#UNSUPPORTED:}" >&2
     exit 0
+fi
+
+# Without text_idx (preprocessor = lower(Body)), ClickHouse hasToken/hasAllTokens/
+# hasAnyTokens/matchPhrase fall back to case-sensitive scans (e.g. Q11 "failed to
+# place order" returns 0 rows instead of matching "Failed to place order"). Wrap
+# Body / a.Body in lower(...) so CH_NO_INDEX=on evaluates identical semantics.
+if [[ "$CH_NO_INDEX" == on ]]; then
+    query=$(printf '%s' "$query" | sed -E 's/(hasToken|hasAllTokens|hasAnyTokens|matchPhrase)\((a\.)?Body,/\1(lower(\2Body),/g')
 fi
 
 tmp_out=$(mktemp)

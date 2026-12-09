@@ -22,6 +22,15 @@ set -euo pipefail
 export CH_EXEC_STDIN=1
 CH=( "$CLICKHOUSE_BIN" client --host "$CH_HOST" --port "$CH_TCP_PORT" "--$CH_INDEX_SETTING" )
 
+# CH_NO_INDEX=on omits the text_idx inverted index from create.sql so ClickHouse
+# creates the exact same MergeTree ORDER BY (ServiceName, Timestamp) table with
+# ZSTD columns, minus the inverted index (pure columnar scan baseline).
+: "${CH_NO_INDEX:=off}"
+case "$CH_NO_INDEX" in
+    off|on) ;;
+    *) echo "CH_NO_INDEX must be on or off" >&2; exit 1 ;;
+esac
+
 # CH_PHRASE_INDEX=on (default) stores token positions in the text index
 # (support_phrase_search), as upstream's schema and serenedb/searchbench#9 do:
 # matchPhrase is then resolved by the index. off: matchPhrase uses the index
@@ -35,6 +44,10 @@ case "$CH_PHRASE_INDEX" in
     off) phrase_opt=""; phrase_setting="" ;;
     *) echo "CH_PHRASE_INDEX must be on or off" >&2; exit 1 ;;
 esac
+if [[ "$CH_NO_INDEX" == on ]]; then
+    phrase_opt=""
+    phrase_setting=""
+fi
 # CH_ORDER_BY: the MergeTree sorting key. Default (ServiceName, Timestamp), as in
 # upstream serenedb/searchbench and TextBench: rows of a service are contiguous and
 # time-ordered, which compresses the attribute maps far better and lets time-sorted
@@ -59,8 +72,19 @@ if [[ -n "${CH_MAX_PART_BYTES:-}" ]]; then
     part_setting="max_bytes_to_merge_at_max_space_in_pool = ${CH_MAX_PART_BYTES}"
     if [[ -n "$phrase_setting" ]]; then phrase_setting="${phrase_setting}, ${part_setting}"; else phrase_setting="SETTINGS ${part_setting}"; fi
 fi
-echo "==> creating schema (order by: ${CH_ORDER_BY}, phrase index: ${CH_PHRASE_INDEX}, max part bytes: ${CH_MAX_PART_BYTES:-default}, storage: ${CH_STORAGE:-local})"
-sed -e "s|__PHRASE_OPT__|${phrase_opt}|" -e "s|__ORDER_BY__|${CH_ORDER_BY}|" -e "s|^-- __PHRASE_SETTING__\$|${phrase_setting}|" create.sql \
+echo "==> creating schema (order by: ${CH_ORDER_BY}, no-index: ${CH_NO_INDEX}, phrase index: ${CH_PHRASE_INDEX}, max part bytes: ${CH_MAX_PART_BYTES:-default}, storage: ${CH_STORAGE:-local})"
+create_sed_args=(
+    -e "s|__PHRASE_OPT__|${phrase_opt}|"
+    -e "s|__ORDER_BY__|${CH_ORDER_BY}|"
+    -e "s|^-- __PHRASE_SETTING__\$|${phrase_setting}|"
+)
+if [[ "$CH_NO_INDEX" == on ]]; then
+    create_sed_args+=(
+        -e "/^[[:space:]]*INDEX text_idx(Body)/d"
+        -e "s|^\([[:space:]]*\`LogAttributes\`.*\),\$|\1|"
+    )
+fi
+sed "${create_sed_args[@]}" create.sql \
     | "${CH[@]}" --multiquery
 
 [[ -d "$SEARCHBENCH_DATA_DIR" ]] || { echo "missing data dir: $SEARCHBENCH_DATA_DIR" >&2; exit 1; }

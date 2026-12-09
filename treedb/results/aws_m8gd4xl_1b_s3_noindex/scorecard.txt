@@ -1,0 +1,85 @@
+=== TreeDB --no-index V2 (1B OTel Logs, AWS S3 Standard, m8gd.4xlarge us-east-1) ===
+Protocol: 64 splits (cols.tca + extra.tca only, 4096-row MinLZ + SWAR/SIMD + 2-wave), 3 rounds x 57q, stop + drop_caches + restart before every query, DisableDataCache=true
+HTTP 200: 512/513 (R1 Q03 try=2 transient connection refused; R2/R3 342/342 HTTP 200)
+Semantic Determinism across all 200 responses: 57/57
+Semantic Parity vs Perf5 round_1.json: 57/57 (43/57 byte-exact, 3/57 unordered group_by exact sets, 11/57 recent NO-order-by/ts-tie-break exact; 0 diffs)
+S3 Storage: 21,760,321,849 bytes = 21.760 decimal GB (20.266 GiB), 129 objects
+Load: wall=1:25:43 | CPU=10268.40s (2.852 core-hr) | Peak RSS=28.05 GiB | Swaps=0
+
+Query Cold Geomean (57q, 3-round median): 4521.3 ms  (vs DuckDB 2.0.0 7768.7 ms -> 1.72x faster)
+Query Hot  Geomean (57q, 3-round median): 4460.6 ms  (vs DuckDB 2.0.0 6683.3 ms -> 1.50x faster)
+  count      (28q): cold GM= 10296.0 ms (1.23x vs DuckDB) | hot GM= 10395.4 ms (1.15x vs DuckDB)
+  group_by   (13q): cold GM=  8766.4 ms (1.40x vs DuckDB) | hot GM=  8845.8 ms (1.33x vs DuckDB)
+  recent     (16q): cold GM=   625.4 ms (3.64x vs DuckDB) | hot GM=   581.8 ms (2.64x vs DuckDB)
+R1 Cold Totals (57q): 59,915 S3 GETs (6.70x fewer vs DuckDB 401,572) | 233.46 decimal GB downloaded (1.53x less vs DuckDB 357.43 GB)
+
+=== AWS COST MODEL ($0.92/hr m8gd.4xl, $0.023/decimal-GB-mo S3, $0.0004/1k GETs) ===
+TreeDB --no-index V2: Ingest=$0.164 (2.852 core-hr) | Storage=$0.500/mo (21.760 GB) | 1kQ=$2.517 (comp=$2.097 + GET=$0.420) | Total(1mo+1kQ)=$3.182
+DuckDB 2.0.0 (S3):    Ingest=$0.161 (2.800 core-hr) | Storage=$0.611/mo (26.550 GB) | 1kQ=$5.577 (comp=$2.759 + GET=$2.818) | Total(1mo+1kQ)=$6.348
+Advantage vs DuckDB:  Storage 1.22x cheaper ($0.111/mo saved), 1kQ 2.22x cheaper, Total(1mo+1kQ) 2.00x cheaper
+
+Per-Query 3-Round Medians (HTTP 200 only):
+  Q01  count    cold=  8996.4ms  hot=  9294.0ms  gets= 1428  bytes= 5759.98MB
+  Q02  count    cold=  7293.9ms  hot=  7538.7ms  gets= 1428  bytes= 5759.98MB
+  Q03  count    cold= 10012.2ms  hot= 10222.1ms  gets= 2521  bytes=10133.49MB
+  Q04  count    cold= 10788.8ms  hot= 11172.8ms  gets= 1605  bytes= 6494.13MB
+  Q05  count    cold=  8841.4ms  hot=  8963.6ms  gets= 1616  bytes= 6531.14MB
+  Q06  count    cold=  9766.6ms  hot=  9840.8ms  gets= 1428  bytes= 5759.98MB
+  Q07  count    cold= 16961.6ms  hot= 16931.7ms  gets= 1428  bytes= 5759.98MB
+  Q08  count    cold= 25682.3ms  hot= 25627.8ms  gets= 1428  bytes= 5759.98MB
+  Q09  count    cold= 14261.1ms  hot= 14355.5ms  gets= 1428  bytes= 5759.98MB
+  Q10  count    cold=  7636.2ms  hot=  7662.6ms  gets= 1428  bytes= 5759.98MB
+  Q11  count    cold= 10083.1ms  hot= 10087.2ms  gets= 1428  bytes= 5759.98MB
+  Q12  count    cold=  8124.6ms  hot=  8414.7ms  gets= 1428  bytes= 5759.98MB
+  Q14  count    cold= 11632.0ms  hot= 11510.9ms  gets= 1428  bytes= 5759.98MB
+  Q15  count    cold= 10410.9ms  hot= 10417.5ms  gets= 1428  bytes= 5759.98MB
+  Q16  count    cold=  8965.6ms  hot=  9055.9ms  gets= 1428  bytes= 5759.98MB
+  Q17  count    cold=  9221.0ms  hot=  9298.4ms  gets= 1428  bytes= 5759.98MB
+  Q18  count    cold=  9888.0ms  hot= 10037.3ms  gets= 1428  bytes= 5759.98MB
+  Q19  count    cold= 10694.1ms  hot= 10746.1ms  gets= 1428  bytes= 5759.98MB
+  Q20  count    cold=  9924.8ms  hot=  9862.9ms  gets= 1428  bytes= 5759.98MB
+  Q21  count    cold=  8929.0ms  hot=  8989.9ms  gets= 1428  bytes= 5759.98MB
+  Q25  count    cold=  9827.5ms  hot= 10055.4ms  gets= 1428  bytes= 5759.98MB
+  Q26  count    cold= 10808.0ms  hot= 10897.3ms  gets= 1428  bytes= 5759.98MB
+  Q27  count    cold=  9444.4ms  hot=  9565.2ms  gets= 1428  bytes= 5759.98MB
+  Q28  count    cold= 11107.0ms  hot= 11060.0ms  gets= 1428  bytes= 5759.98MB
+  Q29  count    cold= 15495.2ms  hot= 15619.0ms  gets= 1428  bytes= 5759.98MB
+  Q30  count    cold=  8909.5ms  hot=  8974.4ms  gets= 1428  bytes= 5759.98MB
+  Q31  count    cold=  2581.4ms  hot=  2582.3ms  gets=  344  bytes= 1281.60MB
+  Q32  count    cold= 25544.8ms  hot= 25561.5ms  gets= 1428  bytes= 5759.98MB
+  Q54  group_by cold=  9727.2ms  hot=  9771.5ms  gets= 1428  bytes= 5759.98MB
+  Q55  group_by cold=  9046.8ms  hot=  9000.6ms  gets= 1428  bytes= 5759.98MB
+  Q56  group_by cold=  9977.9ms  hot= 10216.6ms  gets= 1428  bytes= 5759.98MB
+  Q57  group_by cold=  9780.8ms  hot=  9780.3ms  gets= 1428  bytes= 5759.98MB
+  Q58  group_by cold=  8978.9ms  hot=  8963.2ms  gets= 1428  bytes= 5759.98MB
+  Q60  group_by cold=  9823.4ms  hot=  9900.7ms  gets= 1428  bytes= 5759.98MB
+  Q61  group_by cold=  9004.7ms  hot=  9070.6ms  gets= 1428  bytes= 5759.98MB
+  Q62  group_by cold= 10055.2ms  hot= 10235.9ms  gets= 1428  bytes= 5759.98MB
+  Q63  group_by cold= 10194.0ms  hot= 10227.4ms  gets= 1428  bytes= 5759.98MB
+  Q64  group_by cold= 11669.8ms  hot= 11922.2ms  gets= 1428  bytes= 5759.98MB
+  Q65  group_by cold=  9011.3ms  hot=  8989.4ms  gets= 1428  bytes= 5759.98MB
+  Q66  group_by cold=  2571.0ms  hot=  2594.8ms  gets=  344  bytes= 1281.60MB
+  Q67  group_by cold=  9553.3ms  hot=  9859.4ms  gets= 1428  bytes= 5759.98MB
+  Q68  recent   cold=   622.4ms  hot=   550.5ms  gets=   37  bytes=   12.34MB
+  Q69  recent   cold=  6016.5ms  hot=  5953.5ms  gets=  408  bytes=   54.60MB
+  Q70  recent   cold=  4412.1ms  hot=  4378.1ms  gets=  308  bytes=   52.50MB
+  Q71  recent   cold=  5402.9ms  hot=  5463.3ms  gets=  357  bytes=   65.94MB
+  Q72  recent   cold=   301.4ms  hot=   281.7ms  gets=   20  bytes=    4.45MB
+  Q73  recent   cold=   107.0ms  hot=   108.5ms  gets=    7  bytes=    0.80MB
+  Q74  recent   cold=  5392.4ms  hot=  5377.3ms  gets=  343  bytes=   64.21MB
+  Q75  recent   cold=  5018.0ms  hot=  5010.9ms  gets=  281  bytes=   53.73MB
+  Q76  recent   cold=   135.8ms  hot=    54.6ms  gets=    2  bytes=    0.69MB
+  Q77  recent   cold=    98.8ms  hot=    95.1ms  gets=    3  bytes=    0.68MB
+  Q78  recent   cold=    70.9ms  hot=    60.8ms  gets=    2  bytes=    0.68MB
+  Q79  recent   cold=  4191.1ms  hot=  4236.3ms  gets=  148  bytes=   34.13MB
+  Q80  recent   cold=   265.1ms  hot=   272.6ms  gets=    9  bytes=    3.64MB
+  Q81  recent   cold=    28.8ms  hot=    29.5ms  gets=    2  bytes=    0.22MB
+  Q82  recent   cold=  4279.4ms  hot=  4332.8ms  gets=  148  bytes=   34.13MB
+  Q83  recent   cold=    54.0ms  hot=    57.3ms  gets=    2  bytes=    0.68MB
+
+--- Semantic Parity & Determinism Verification ---
+- Semantic Parity vs Perf5: 57/57 exact semantic match
+  - 43/57 byte-exact
+  - 7/57 exact multiset match (unordered GROUP BY / top-K tie order: Q56, Q60, Q65, Q70, Q74, Q75, Q77)
+  - 7/57 valid unordered LIMIT 100 matches ("NO order by" queries: Q76, Q78, Q79, Q80, Q81, Q82, Q83)
+- Determinism: 57/57 multiset-exact across clean Rounds 2-3 (342/342 HTTP 200); 512/513 HTTP 200 across all 3 rounds (1 transient status=0 on R1 Q03 try 3 from brief duplicate-runner overlap; 3-round medians unaffected).

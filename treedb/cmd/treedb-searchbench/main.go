@@ -26,6 +26,15 @@ func envIntOrDefault(key string, def int) int {
 	return def
 }
 
+func envBoolOrDefault(key string, def bool) bool {
+	if v := os.Getenv(key); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintf(os.Stderr, "usage: treedb-searchbench <load|serve|version> [flags]\n")
@@ -47,12 +56,14 @@ func main() {
 		s3Endpoint := fs.String("s3-endpoint", os.Getenv("TREEDB_S3_ENDPOINT"), "Custom S3 endpoint URL")
 		splits := fs.Int("splits", envIntOrDefault("TREEDB_SPLITS", 0), "Number of splits (0=auto)")
 		workers := fs.Int("workers", envIntOrDefault("TREEDB_LOAD_WORKERS", 0), "Parallel split build workers (0=GOMAXPROCS)")
+		noIndex := fs.Bool("no-index", envBoolOrDefault("TREEDB_NO_INDEX", false), "Build cols.tca + extra.tca only (skip text_v3.tca)")
 		_ = fs.Parse(args)
 
 		err := runLoad(context.Background(), LoadConfig{
 			InputDir: *inputDir,
 			Splits:   *splits,
 			Workers:  *workers,
+			NoIndex:  *noIndex,
 			Storage: StorageConfig{
 				LocalDir:   *dataDir,
 				S3Bucket:   *s3Bucket,
@@ -75,6 +86,7 @@ func main() {
 		s3Region := fs.String("s3-region", os.Getenv("TREEDB_S3_REGION"), "S3 region")
 		s3Endpoint := fs.String("s3-endpoint", os.Getenv("TREEDB_S3_ENDPOINT"), "Custom S3 endpoint URL")
 		concurrency := fs.Int("concurrency", envIntOrDefault("TREEDB_QUERY_CONCURRENCY", 0), "Split fan-out concurrency (0=GOMAXPROCS)")
+		noIndex := fs.Bool("no-index", envBoolOrDefault("TREEDB_NO_INDEX", false), "Force streaming cols.tca scan mode (also auto-detected)")
 		_ = fs.Parse(args)
 
 		err := runServe(context.Background(), *listen, StorageConfig{
@@ -83,7 +95,7 @@ func main() {
 			S3Prefix:   *s3Prefix,
 			S3Region:   *s3Region,
 			S3Endpoint: *s3Endpoint,
-		}, *concurrency)
+		}, *concurrency, *noIndex)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "serve error: %v\n", err)
 			os.Exit(1)

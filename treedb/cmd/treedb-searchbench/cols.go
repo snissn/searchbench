@@ -12,16 +12,21 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minlz"
+	"github.com/snissn/gomap/TreeDB/collections"
 )
 
 const (
 	colsMagic     = "TDBCOL01"
-	fastBlockRows = 65536
-	dictBlockRows = 524288
-	bodyBlockRows = 512
+	fastBlockRows        = 65536
+	dictBlockRows        = 524288
+	bodyBlockRows        = 512
+	noIndexBodyBlockRows = 4096
 
 	codecZSTD  uint8 = 0
 	codecMinLZ uint8 = 1
+
+	colsSortModeClustered       = "svc_min_sev_scope_ts"
+	maxScopeRunsCompressedBytes = 256 << 10
 )
 
 var (
@@ -88,8 +93,14 @@ type MinuteRun struct {
 	EndDoc    uint32 `json:"e"`
 }
 
+type DictRun struct {
+	DictID uint16 `json:"d"`
+	EndDoc uint32 `json:"e"`
+}
+
 type ColsFooter struct {
 	RowCount         uint32         `json:"row_count"`
+	SortMode         string         `json:"sort_mode,omitempty"`
 	MinTimestamp     int64          `json:"min_timestamp"`
 	MaxTimestamp     int64          `json:"max_timestamp"`
 	FastBlockRows    uint32         `json:"fast_block_rows"`
@@ -108,6 +119,8 @@ type ColsFooter struct {
 	ScopeNameDict    []string       `json:"scope_name_dict"`
 	BaseMinute       int64          `json:"base_minute,omitempty"`
 	MinuteRuns       []MinuteRun    `json:"minute_runs,omitempty"`
+	SeverityRuns     []DictRun      `json:"severity_runs,omitempty"`
+	ScopeRuns        []DictRun      `json:"scope_runs,omitempty"`
 	TsBlocks         []BlockRef     `json:"ts_blocks"`
 	MinuteBlocks     []BlockRef     `json:"minute_blocks,omitempty"`
 	SevTextBlocks    []BlockRef     `json:"sev_text_blocks"`
@@ -321,16 +334,25 @@ func tsToMinute(ts int64) int64 {
 }
 
 func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
+	return writeColsAndExtraWithOpts(sb, false)
+}
+
+func writeColsAndExtraWithOpts(sb *splitBuffer, noIndex bool) (colsBytes []byte, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
 	rows := sb.rows
 	n := len(rows)
 	var cbuf bytes.Buffer
 	cbuf.WriteString(colsMagic)
 
+	bodyBlkSize := bodyBlockRows
+	if noIndex {
+		bodyBlkSize = noIndexBodyBlockRows
+	}
 	footer := ColsFooter{
 		RowCount:         uint32(n),
+		SortMode:         colsSortModeClustered,
 		FastBlockRows:    fastBlockRows,
 		DictBlockRows:    dictBlockRows,
-		BodyBlockRows:    bodyBlockRows,
+		BodyBlockRows:    uint32(bodyBlkSize),
 		SeverityTextDict: sb.sevTexts,
 		ScopeNameDict:    sb.scopes,
 	}
@@ -412,7 +434,11 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 	footer.SevTextCodec = codecMinLZ
 	footer.SevNumCodec = codecMinLZ
 	footer.ScopeCodec = codecMinLZ
-	footer.BodyCodec = codecZSTD
+	if noIndex {
+		footer.BodyCodec = codecMinLZ
+	} else {
+		footer.BodyCodec = codecZSTD
+	}
 
 	// 1. Timestamp blocks (delta zig-zag varint + MinLZ LevelBalancedSIMD).
 	for start := 0; start < n; start += fastBlockRows {
@@ -474,6 +500,49 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			MinOffset: curOff,
 			EndDoc:    uint32(n),
 		})
+	}
+
+	// 1c. RLE-encoded SeverityRuns in footer (0 S3 GETs for GROUP BY SeverityText & recent).
+	{
+		curSev := rows[0].SevTextID
+		for i := 1; i < n; i++ {
+			if rows[i].SevTextID != curSev {
+				footer.SeverityRuns = append(footer.SeverityRuns, DictRun{
+					DictID: curSev,
+					EndDoc: uint32(i),
+				})
+				curSev = rows[i].SevTextID
+			}
+		}
+		footer.SeverityRuns = append(footer.SeverityRuns, DictRun{
+			DictID: curSev,
+			EndDoc: uint32(n),
+		})
+	}
+
+	// 1d. RLE-encoded ScopeRuns in footer (0 S3 GETs for GROUP BY ScopeName & monotonic recent).
+	// Guard compressed footer contribution at 256 KiB/split; fall back cleanly to MinLZ ScopeBlocks if larger.
+	{
+		scopeRuns := make([]DictRun, 0, 256)
+		curScope := rows[0].ScopeID
+		for i := 1; i < n; i++ {
+			if rows[i].ScopeID != curScope {
+				scopeRuns = append(scopeRuns, DictRun{
+					DictID: curScope,
+					EndDoc: uint32(i),
+				})
+				curScope = rows[i].ScopeID
+			}
+		}
+		scopeRuns = append(scopeRuns, DictRun{
+			DictID: curScope,
+			EndDoc: uint32(n),
+		})
+		if rawSR, merr := json.Marshal(scopeRuns); merr == nil {
+			if len(sharedZEnc.EncodeAll(rawSR, nil)) <= maxScopeRunsCompressedBytes {
+				footer.ScopeRuns = scopeRuns
+			}
+		}
 	}
 
 	// 2. SeverityText dictID blocks (large 512K-row blocks + MinLZ LevelSmallestSIMD).
@@ -554,9 +623,9 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 		})
 	}
 
-	// 5. Body blocks (512 rows each for fast LIMIT 100, length-prefixed UTF-8 + ZSTD SpeedBetterCompression).
-	for start := 0; start < n; start += bodyBlockRows {
-		end := start + bodyBlockRows
+	// 5. Body blocks (512 rows + ZSTD for indexed LIMIT 100; 4096 rows + MinLZ LevelSmallestSIMD for --no-index streaming scan).
+	for start := 0; start < n; start += bodyBlkSize {
+		end := start + bodyBlkSize
 		if end > n {
 			end = n
 		}
@@ -568,7 +637,10 @@ func writeColsAndExtra(sb *splitBuffer) (colsBytes []byte, extraBytes []byte, se
 			scratch = append(scratch, tmp[:k]...)
 			scratch = append(scratch, sb.bodyArena[r.BodyOff:r.BodyOff+uint64(r.BodyLen)]...)
 		}
-		comp = sharedZBetterEnc.EncodeAll(scratch, comp[:0])
+		comp, err = encodeBlock(footer.BodyCodec, scratch, comp, minlz.LevelSmallestSIMD)
+		if err != nil {
+			return nil, nil, nil, 0, 0, fmt.Errorf("encode body block: %w", err)
+		}
 		off := int64(cbuf.Len())
 		cbuf.Write(comp)
 		footer.BodyBlocks = append(footer.BodyBlocks, BlockRef{
@@ -609,10 +681,14 @@ func finishAsset(buf *bytes.Buffer, magic string, footer any) ([]byte, error) {
 }
 
 type ColsReader struct {
-	ra         io.ReaderAt
-	size       int64
-	Footer     ColsFooter
-	serviceMap map[string]ServiceRange
+	ra              io.ReaderAt
+	size            int64
+	Footer          ColsFooter
+	serviceMap      map[string]ServiceRange
+	minuteDocRuns   []collections.TextV3DocRun
+	minuteNumBucket int
+	severityDocRuns []collections.TextV3DocRun
+	scopeDocRuns    []collections.TextV3DocRun
 }
 
 func (r *ColsReader) dictBlockRows() uint32 {
@@ -665,11 +741,43 @@ func OpenColsReader(ra io.ReaderAt, size int64) (*ColsReader, error) {
 	for _, sr := range f.Services {
 		smap[sr.Name] = sr
 	}
+	var minDocRuns []collections.TextV3DocRun
+	var minNumBuckets int
+	if len(f.MinuteRuns) > 0 {
+		minDocRuns = make([]collections.TextV3DocRun, len(f.MinuteRuns))
+		var maxOff uint32
+		for i, r := range f.MinuteRuns {
+			b := uint32(r.MinOffset)
+			if b > maxOff {
+				maxOff = b
+			}
+			minDocRuns[i] = collections.TextV3DocRun{Bucket: b, EndDoc: r.EndDoc}
+		}
+		minNumBuckets = int(maxOff) + 1
+	}
+	var sevDocRuns []collections.TextV3DocRun
+	if len(f.SeverityRuns) > 0 {
+		sevDocRuns = make([]collections.TextV3DocRun, len(f.SeverityRuns))
+		for i, r := range f.SeverityRuns {
+			sevDocRuns[i] = collections.TextV3DocRun{Bucket: uint32(r.DictID), EndDoc: r.EndDoc}
+		}
+	}
+	var scopeDocRuns []collections.TextV3DocRun
+	if len(f.ScopeRuns) > 0 {
+		scopeDocRuns = make([]collections.TextV3DocRun, len(f.ScopeRuns))
+		for i, r := range f.ScopeRuns {
+			scopeDocRuns[i] = collections.TextV3DocRun{Bucket: uint32(r.DictID), EndDoc: r.EndDoc}
+		}
+	}
 	return &ColsReader{
-		ra:         ra,
-		size:       size,
-		Footer:     f,
-		serviceMap: smap,
+		ra:              ra,
+		size:            size,
+		Footer:          f,
+		serviceMap:      smap,
+		minuteDocRuns:   minDocRuns,
+		minuteNumBucket: minNumBuckets,
+		severityDocRuns: sevDocRuns,
+		scopeDocRuns:    scopeDocRuns,
 	}, nil
 }
 
@@ -762,6 +870,219 @@ func (r *ColsReader) tightenRangeByTsBlocks(minDoc, maxDoc uint32, hasMinTs bool
 	return newMin, newMax, r.Footer.TsBlocks[ovFirst].MaxTs, true, true
 }
 
+// BuildMonotonicSlices constructs contiguous docID slices for Timestamp DESC
+// top-K queries.
+//   - For legacy splits (SortMode == ""), each ServiceRange is already strictly
+//     Timestamp DESC, so 1 slice per matching service is returned with monotonic=true.
+//   - For clustered splits (SortMode == "svc_min_sev_scope_ts"):
+//     * If SeverityRuns and ScopeRuns are both present, we intersect
+//       ServiceRange x MinuteRuns x SeverityRuns x ScopeRuns to emit exact
+//       (Service, Minute, Severity, Scope) sub-slices where Timestamp is strictly
+//       non-increasing (monotonic=true), skipping minutes outside [minTs, maxTs].
+//     * If ScopeRuns is absent (fallback), we emit (Service, Minute) slices with
+//       exact minute upper-bound MaxScore and monotonic=false so callers do NOT
+//       early-exit mid-minute.
+func (r *ColsReader) BuildMonotonicSlices(service string, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64) ([]collections.TextV3SortedSlice, bool) {
+	var candidates []ServiceRange
+	if service != "" {
+		sr, ok := r.ServiceRange(service)
+		if !ok {
+			return nil, true
+		}
+		candidates = []ServiceRange{sr}
+	} else {
+		candidates = r.Footer.Services
+	}
+
+	if r.Footer.SortMode != colsSortModeClustered {
+		slices := make([]collections.TextV3SortedSlice, 0, len(candidates))
+		for _, sr := range candidates {
+			if (hasMinTs && sr.MaxTs < minTs) || (hasMaxTs && sr.MinTs > maxTs) {
+				continue
+			}
+			minDoc, maxDoc := sr.MinDoc, sr.MaxDoc
+			maxScore := sr.MaxTs
+			if hasMinTs || hasMaxTs {
+				newMin, newMax, firstMaxTs, hasFirstMax, ok := r.tightenRangeByTsBlocks(minDoc, maxDoc, hasMinTs, minTs, hasMaxTs, maxTs)
+				if !ok {
+					continue
+				}
+				minDoc, maxDoc = newMin, newMax
+				if hasFirstMax && firstMaxTs < maxScore {
+					maxScore = firstMaxTs
+				}
+			}
+			if hasMaxTs && maxScore > maxTs {
+				maxScore = maxTs
+			}
+			slices = append(slices, collections.TextV3SortedSlice{
+				MinDoc:      minDoc,
+				MaxDoc:      maxDoc,
+				MaxScore:    maxScore,
+				HasMaxScore: true,
+			})
+		}
+		return slices, true
+	}
+
+	minRuns := r.Footer.MinuteRuns
+	sevRuns := r.Footer.SeverityRuns
+	scopeRuns := r.Footer.ScopeRuns
+	baseMin := r.Footer.BaseMinute
+	hasExactSubRuns := len(sevRuns) > 0 && len(scopeRuns) > 0
+	fastBlkRows := r.Footer.FastBlockRows
+	tsBlocks := r.Footer.TsBlocks
+
+	slices := make([]collections.TextV3SortedSlice, 0, len(candidates)*4)
+	for _, sr := range candidates {
+		if (hasMinTs && sr.MaxTs < minTs) || (hasMaxTs && sr.MinTs > maxTs) {
+			continue
+		}
+		if len(minRuns) == 0 {
+			maxScore := sr.MaxTs
+			if hasMaxTs && maxScore > maxTs {
+				maxScore = maxTs
+			}
+			slices = append(slices, collections.TextV3SortedSlice{
+				MinDoc:      sr.MinDoc,
+				MaxDoc:      sr.MaxDoc,
+				MaxScore:    maxScore,
+				HasMaxScore: true,
+			})
+			continue
+		}
+
+		// Find first MinuteRun overlapping sr.MinDoc.
+		mi := sort.Search(len(minRuns), func(i int) bool {
+			return minRuns[i].EndDoc > sr.MinDoc
+		})
+		var si, sci int
+		if hasExactSubRuns {
+			si = sort.Search(len(sevRuns), func(i int) bool {
+				return sevRuns[i].EndDoc > sr.MinDoc
+			})
+			sci = sort.Search(len(scopeRuns), func(i int) bool {
+				return scopeRuns[i].EndDoc > sr.MinDoc
+			})
+		}
+
+		for ; mi < len(minRuns); mi++ {
+			var mStart uint32
+			if mi > 0 {
+				mStart = minRuns[mi-1].EndDoc
+			}
+			if mStart >= sr.MaxDoc {
+				break
+			}
+			if mStart < sr.MinDoc {
+				mStart = sr.MinDoc
+			}
+			mEnd := minRuns[mi].EndDoc
+			if mEnd > sr.MaxDoc {
+				mEnd = sr.MaxDoc
+			}
+			if mEnd <= mStart {
+				continue
+			}
+
+			mEpoch := baseMin + int64(minRuns[mi].MinOffset)
+			minuteMinTs := mEpoch * 60 * 1_000_000_000
+			minuteMaxTs := (mEpoch+1)*60*1_000_000_000 - 1
+			if (hasMinTs && minuteMaxTs < minTs) || (hasMaxTs && minuteMinTs > maxTs) {
+				continue
+			}
+
+			mMaxScore := sr.MaxTs
+			if minuteMaxTs < mMaxScore {
+				mMaxScore = minuteMaxTs
+			}
+			if hasMaxTs && maxTs < mMaxScore {
+				mMaxScore = maxTs
+			}
+
+			if !hasExactSubRuns {
+				slices = append(slices, collections.TextV3SortedSlice{
+					MinDoc:      mStart,
+					MaxDoc:      mEnd,
+					MaxScore:    mMaxScore,
+					HasMaxScore: true,
+				})
+				continue
+			}
+
+			// Advance si and sci to cover mStart.
+			for si < len(sevRuns) && sevRuns[si].EndDoc <= mStart {
+				si++
+			}
+			for sci < len(scopeRuns) && scopeRuns[sci].EndDoc <= mStart {
+				sci++
+			}
+
+			cur := mStart
+			for cur < mEnd && si < len(sevRuns) && sci < len(scopeRuns) {
+				nextEnd := mEnd
+				if sevRuns[si].EndDoc < nextEnd {
+					nextEnd = sevRuns[si].EndDoc
+				}
+				if scopeRuns[sci].EndDoc < nextEnd {
+					nextEnd = scopeRuns[sci].EndDoc
+				}
+				if nextEnd > cur {
+					sMax := mMaxScore
+					if fastBlkRows > 0 && len(tsBlocks) > 0 {
+						blk := int(cur / fastBlkRows)
+						if blk < len(tsBlocks) && tsBlocks[blk].MaxTs < sMax {
+							sMax = tsBlocks[blk].MaxTs
+						}
+					}
+					slices = append(slices, collections.TextV3SortedSlice{
+						MinDoc:      cur,
+						MaxDoc:      nextEnd,
+						MaxScore:    sMax,
+						HasMaxScore: true,
+					})
+				}
+				cur = nextEnd
+				if si < len(sevRuns) && sevRuns[si].EndDoc <= cur {
+					si++
+				}
+				if sci < len(scopeRuns) && scopeRuns[sci].EndDoc <= cur {
+					sci++
+				}
+			}
+		}
+	}
+	return slices, hasExactSubRuns && len(minRuns) > 0
+}
+
+func resolveDictRun(runs []DictRun, docID uint32, cursor *int) (uint32, bool) {
+	if len(runs) == 1 {
+		if docID >= runs[0].EndDoc {
+			return 0, false
+		}
+		return uint32(runs[0].DictID), true
+	}
+	cur := *cursor
+	if cur < len(runs) && (cur == 0 || docID >= runs[cur-1].EndDoc) {
+		for cur < len(runs) && docID >= runs[cur].EndDoc {
+			cur++
+		}
+		if cur < len(runs) {
+			*cursor = cur
+			return uint32(runs[cur].DictID), true
+		}
+		return 0, false
+	}
+	idx := sort.Search(len(runs), func(i int) bool {
+		return runs[i].EndDoc > docID
+	})
+	if idx >= len(runs) {
+		return 0, false
+	}
+	*cursor = idx
+	return uint32(runs[idx].DictID), true
+}
+
 type ColsQuerySession struct {
 	r               *ColsReader
 	tsBlocks        map[int][]int64
@@ -783,6 +1104,8 @@ type ColsQuerySession struct {
 	scopeFlatU8     []uint8
 	scopeFlatU16    []uint16
 	minuteRunCursor int
+	sevRunCursor    int
+	scopeRunCursor  int
 	err             error
 }
 
@@ -969,6 +1292,9 @@ func (s *ColsQuerySession) SeverityTextID(docID uint32) (uint32, bool) {
 	if s.err != nil {
 		return 0, false
 	}
+	if runs := s.r.Footer.SeverityRuns; len(runs) > 0 {
+		return resolveDictRun(runs, docID, &s.sevRunCursor)
+	}
 	if s.sevTxtFlatU8 != nil {
 		if docID >= s.sevTxtFlatBase {
 			idx := docID - s.sevTxtFlatBase
@@ -1039,6 +1365,9 @@ func (s *ColsQuerySession) SeverityNumber(docID uint32) (uint8, bool) {
 func (s *ColsQuerySession) ScopeNameID(docID uint32) (uint32, bool) {
 	if s.err != nil {
 		return 0, false
+	}
+	if runs := s.r.Footer.ScopeRuns; len(runs) > 0 {
+		return resolveDictRun(runs, docID, &s.scopeRunCursor)
 	}
 	if s.scopeFlatU8 != nil {
 		if docID >= s.scopeFlatBase {
