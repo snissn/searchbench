@@ -1,9 +1,6 @@
 package main
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"os"
@@ -72,22 +69,4 @@ func openStorageBackend(cfg StorageConfig) (objstore.Backend, string, error) {
 		return nil, "", fmt.Errorf("init fs backend: %w", err)
 	}
 	return b, strings.Trim(cfg.S3Prefix, "/"), nil
-}
-
-func putAsset(ctx context.Context, backend objstore.Backend, splitPrefix, relPath string, data []byte) (objstore.RemoteObjectRef, error) {
-	sum := sha256.Sum256(data)
-	hexSum := hex.EncodeToString(sum[:])
-	objKey := relPath
-	if splitPrefix != "" {
-		objKey = strings.TrimRight(splitPrefix, "/") + "/" + relPath
-	}
-	if err := backend.Put(ctx, objKey, data, "application/octet-stream"); err != nil {
-		return objstore.RemoteObjectRef{}, fmt.Errorf("put %s: %w", objKey, err)
-	}
-	return objstore.RemoteObjectRef{
-		Path:      relPath,
-		ObjectKey: relPath,
-		Bytes:     int64(len(data)),
-		SHA256:    hexSum,
-	}, nil
 }

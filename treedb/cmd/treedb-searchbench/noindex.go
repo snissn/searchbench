@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/bits"
 	"regexp"
 	"sort"
@@ -142,15 +143,15 @@ const (
 )
 
 type noIndexLeaf struct {
-	kind       noIndexLeafKind
-	lit        []byte
-	re         *regexp.Regexp
-	terms      [][]byte
-	slop       int
-	bitIdx     uint8
-	anchor     []byte // longest literal substring for SIMD prefiltering
-	anchorOff  int    // byte offset of anchor inside lit (for leafDotPattern)
-	asciiFast  bool   // true if leaf can be evaluated directly via bytes.Index on lowercased ASCII row
+	kind      noIndexLeafKind
+	lit       []byte
+	re        *regexp.Regexp
+	terms     [][]byte
+	slop      int
+	bitIdx    uint8
+	anchor    []byte // longest literal substring for SIMD prefiltering
+	anchorOff int    // byte offset of anchor inside lit (for leafDotPattern)
+	asciiFast bool   // true if leaf can be evaluated directly via bytes.Index on lowercased ASCII row
 }
 
 type noIndexNodeKind uint8
@@ -177,18 +178,18 @@ type noIndexNode struct {
 }
 
 type noIndexMatcher struct {
-	matchAll       bool
-	hasNot         bool
-	asciiFast      bool
-	root           *noIndexNode
-	leaves         []noIndexLeaf
-	hasPhrases     bool
-	earlyOr        bool
-	earlyAndMask   uint64
-	earlyMinMatch  int
-	earlyMinMask   uint64
-	prefilterReq   [][]byte // ALL must appear in lowerBlock (sorted longest-first)
-	prefilterAny   [][]byte // if non-empty, AT LEAST ONE must appear in lowerBlock
+	matchAll      bool
+	hasNot        bool
+	asciiFast     bool
+	root          *noIndexNode
+	leaves        []noIndexLeaf
+	hasPhrases    bool
+	earlyOr       bool
+	earlyAndMask  uint64
+	earlyMinMatch int
+	earlyMinMask  uint64
+	prefilterReq  [][]byte // ALL must appear in lowerBlock (sorted longest-first)
+	prefilterAny  [][]byte // if non-empty, AT LEAST ONE must appear in lowerBlock
 }
 
 type noIndexScanState struct {
@@ -1203,6 +1204,29 @@ func (m *noIndexMatcher) matchUnicode(body []byte, st *noIndexScanState) bool {
 
 // --- Chunked BodyBlock streaming with SWAR lowercasing & SIMD block prefilter ---
 
+var bodyBlockCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+// decodeBodySplitBlock verifies per-block CRC32C and decodes a ColumnSplitString
+// Body block via AutoCodec into dst, checks plain length-prefixed encoding
+// (encMode == 0), and returns both the full backing buffer (for pool reuse) and
+// the uvarint-prefixed payload slice raw[1:].
+func decodeBodySplitBlock(dst []byte, bm collections.ColumnSplitBlockMeta, comp []byte) (backing, payload []byte, err error) {
+	if got := crc32.Checksum(comp, bodyBlockCRC32CTable); got != bm.CRC32C {
+		return dst, nil, fmt.Errorf("body block crc32c mismatch: got 0x%08x want 0x%08x", got, bm.CRC32C)
+	}
+	raw, err := collections.DecodeAutoBlock(dst[:0], bm.Codec, int(bm.RawLen), comp, collections.DefaultAutoCodecMaxDecodeBytes)
+	if err != nil {
+		return dst, nil, err
+	}
+	if len(raw) < 1 {
+		return raw, nil, errors.New("empty body column block")
+	}
+	if raw[0] != 0 {
+		return raw, nil, fmt.Errorf("unsupported body string encoding mode %d", raw[0])
+	}
+	return raw, raw[1:], nil
+}
+
 // scanBodyBlocksChunked reads contiguous BodyBlocks covering [minDoc, maxDoc)
 // in <= 4 MiB coalesced ReadAt chunks, skips TsBlocks with tsBlockMatch < 0,
 // decodes + SWAR-lowercases each block into pooled buffers, applies the
@@ -1215,21 +1239,20 @@ func scanBodyBlocksChunked(
 	hasMaxTs bool, maxTs int64,
 	fn func(blkStart uint32, blkCnt int, raw, lower []byte, tsMatch int, blockHasHighByte bool, activeMask uint64) (bool, error),
 ) error {
-	if maxDoc <= minDoc || cols.Footer.RowCount == 0 {
+	if maxDoc <= minDoc || cols.rowCount == 0 {
 		return nil
 	}
-	if maxDoc > cols.Footer.RowCount {
-		maxDoc = cols.Footer.RowCount
+	if maxDoc > cols.rowCount {
+		maxDoc = cols.rowCount
 	}
-	bodyBlkRows := cols.Footer.BodyBlockRows
-	fastBlkRows := cols.Footer.FastBlockRows
-	bodyBlocks := cols.Footer.BodyBlocks
-	if bodyBlkRows == 0 || len(bodyBlocks) == 0 {
+	blkRows := cols.blockRows
+	bodyBlocks := cols.bodyBlocks
+	if blkRows == 0 || len(bodyBlocks) == 0 {
 		return nil
 	}
 
-	firstBlk := int(minDoc / bodyBlkRows)
-	lastBlk := int((maxDoc - 1) / bodyBlkRows)
+	firstBlk := int(minDoc / blkRows)
+	lastBlk := int((maxDoc - 1) / blkRows)
 	if lastBlk >= len(bodyBlocks) {
 		lastBlk = len(bodyBlocks) - 1
 	}
@@ -1248,29 +1271,28 @@ func scanBodyBlocksChunked(
 
 	b := firstBlk
 	for b <= lastBlk {
-		if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(cols.Footer.TsBlocks) > 0 {
-			tsBlk := int((uint32(b) * bodyBlkRows) / fastBlkRows)
-			if cols.tsBlockMatch(tsBlk, hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
+		if (hasMinTs || hasMaxTs) && len(cols.tsBlocks) > 0 {
+			if cols.tsBlockMatch(b, hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
 				b++
 				continue
 			}
 		}
 		chunkStart := b
-		baseOff := bodyBlocks[b].Offset
+		baseOff := int64(bodyBlocks[b].Offset)
 		endOff := baseOff + int64(bodyBlocks[b].Length)
 		b++
 		for b <= lastBlk {
-			if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(cols.Footer.TsBlocks) > 0 {
-				tsBlk := int((uint32(b) * bodyBlkRows) / fastBlkRows)
-				if cols.tsBlockMatch(tsBlk, hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
+			if (hasMinTs || hasMaxTs) && len(cols.tsBlocks) > 0 {
+				if cols.tsBlockMatch(b, hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
 					break
 				}
 			}
 			ref := bodyBlocks[b]
-			if ref.Offset != endOff || (ref.Offset+int64(ref.Length)-baseOff) > maxChunkBytes {
+			refOff := int64(ref.Offset)
+			if refOff != endOff || (refOff+int64(ref.Length)-baseOff) > maxChunkBytes {
 				break
 			}
-			endOff = ref.Offset + int64(ref.Length)
+			endOff = refOff + int64(ref.Length)
 			b++
 		}
 		chunkEnd := b
@@ -1286,30 +1308,31 @@ func scanBodyBlocksChunked(
 
 		for bi := chunkStart; bi < chunkEnd; bi++ {
 			ref := bodyBlocks[bi]
-			rel := int(ref.Offset - baseOff)
+			rel := int(int64(ref.Offset) - baseOff)
 			comp := chunkBuf[rel : rel+int(ref.Length)]
-			blkStart := uint32(bi) * bodyBlkRows
-			blkCnt := int(bodyBlkRows)
-			if blkStart+uint32(blkCnt) > cols.Footer.RowCount {
-				blkCnt = int(cols.Footer.RowCount - blkStart)
+			blkStart := uint32(bi) * blkRows
+			blkCnt := int(blkRows)
+			if blkStart+uint32(blkCnt) > cols.rowCount {
+				blkCnt = int(cols.rowCount - blkStart)
 			}
 			tsMatch := 1
-			if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(cols.Footer.TsBlocks) > 0 {
-				tsMatch = cols.tsBlockMatch(int(blkStart/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+			if (hasMinTs || hasMaxTs) && len(cols.tsBlocks) > 0 {
+				tsMatch = cols.tsBlockMatch(bi, hasMinTs, minTs, hasMaxTs, maxTs)
 				if tsMatch < 0 {
 					continue
 				}
 			}
 
+			var payload []byte
 			var err error
-			rawBuf, err = decodeBlock(cols.Footer.BodyCodec, comp, rawBuf)
+			rawBuf, payload, err = decodeBodySplitBlock(rawBuf, ref, comp)
 			if err != nil {
 				return err
 			}
 			var hasHigh bool
 			activeMask := ^uint64(0)
 			if matcher.asciiFast {
-				lowerBuf, hasHigh = toLowerASCIIBlock(lowerBuf, rawBuf)
+				lowerBuf, hasHigh = toLowerASCIIBlock(lowerBuf, payload)
 				if needPrefilter {
 					var ok bool
 					ok, activeMask = matcher.blockPrefilter(lowerBuf)
@@ -1318,7 +1341,7 @@ func scanBodyBlocksChunked(
 					}
 				}
 			}
-			cont, err := fn(blkStart, blkCnt, rawBuf, lowerBuf, tsMatch, hasHigh, activeMask)
+			cont, err := fn(blkStart, blkCnt, payload, lowerBuf, tsMatch, hasHigh, activeMask)
 			if err != nil {
 				return err
 			}
@@ -1507,9 +1530,9 @@ func pruneSplitDocRange(
 	hasMaxTs bool, maxTs int64,
 ) (minDoc, maxDoc uint32, needTsCheck bool, ok bool) {
 	minDoc = 0
-	maxDoc = cols.Footer.RowCount
-	rangeMinTs := cols.Footer.MinTimestamp
-	rangeMaxTs := cols.Footer.MaxTimestamp
+	maxDoc = cols.rowCount
+	rangeMinTs := cols.minTimestamp
+	rangeMaxTs := cols.maxTimestamp
 
 	if q.Service != "" {
 		sr, found := cols.ServiceRange(q.Service)
@@ -1524,7 +1547,7 @@ func pruneSplitDocRange(
 		rangeMinTs = sr.MinTs
 		rangeMaxTs = sr.MaxTs
 	}
-	if (hasMinTs || hasMaxTs) && cols.Footer.RowCount > 0 && len(cols.Footer.TsBlocks) > 0 {
+	if (hasMinTs || hasMaxTs) && cols.rowCount > 0 && len(cols.tsBlocks) > 0 {
 		newMin, newMax, _, _, found := cols.tightenRangeByTsBlocks(minDoc, maxDoc, hasMinTs, minTs, hasMaxTs, maxTs)
 		if !found {
 			return 0, 0, false, false
@@ -1574,7 +1597,7 @@ func (s *Server) execCountNoIndex(
 
 		var localCount uint64
 		if matcher.matchAll {
-			fastBlkRows := sp.cols.Footer.FastBlockRows
+			blkRows := sp.cols.blockRows
 			for docID := minDoc; docID < maxDoc; docID++ {
 				if needSevCheck {
 					sev, ok := sess.SeverityNumber(docID)
@@ -1583,9 +1606,9 @@ func (s *Server) execCountNoIndex(
 					}
 				}
 				if needTsCheck {
-					m := sp.cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+					m := sp.cols.tsBlockMatch(int(docID/blkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 					if m < 0 {
-						nextDoc := (docID/fastBlkRows + 1) * fastBlkRows
+						nextDoc := (docID/blkRows + 1) * blkRows
 						if nextDoc > docID {
 							docID = nextDoc - 1
 						}
@@ -1674,11 +1697,11 @@ func (s *Server) execCountNoIndex(
 }
 
 // accumulateDictRunBlock accumulates matches in a decoded BodyBlock into counts[]
-// using RLE DictRuns, taking the single-run fast path whenever the block lies
-// entirely inside one run (>75% of blocks under sub-minute clustering!).
+// using RLE TextV3DocRuns, taking the single-run fast path whenever the block
+// lies entirely inside one run.
 func accumulateDictRunBlock(
 	matcher *noIndexMatcher,
-	runs []DictRun,
+	runs []collections.TextV3DocRun,
 	runCur *int,
 	counts []uint64,
 	blkStart uint32,
@@ -1717,7 +1740,7 @@ func accumulateDictRunBlock(
 			return err
 		}
 		if hits > 0 {
-			id := runs[cur].DictID
+			id := runs[cur].Bucket
 			if int(id) < len(counts) {
 				counts[id] += hits
 			}
@@ -1729,7 +1752,7 @@ func accumulateDictRunBlock(
 	pos := 0
 	rawLen := len(raw)
 	runEnd := runs[cur].EndDoc
-	runID := runs[cur].DictID
+	runID := runs[cur].Bucket
 	for i := 0; i < blkCnt; i++ {
 		var l uint64
 		if b := raw[pos]; b < 0x80 {
@@ -1756,7 +1779,7 @@ func accumulateDictRunBlock(
 					return nil
 				}
 				runEnd = runs[cur].EndDoc
-				runID = runs[cur].DictID
+				runID = runs[cur].Bucket
 			}
 			if matcher.MatchPreloweredMasked(raw[pos:end], lower[pos:end], blockHasHighByte, activeMask, st) {
 				if int(runID) < len(counts) {
@@ -1805,8 +1828,8 @@ func (s *Server) execGroupByNoIndex(
 		if len(q.GroupBy) == 1 {
 			switch q.GroupBy[0] {
 			case "SeverityText":
-				dict := sp.cols.Footer.SeverityTextDict
-				sevRuns := sp.cols.Footer.SeverityRuns
+				dict := sp.cols.sevTextDict
+				sevRuns := sp.cols.severityDocRuns
 				if len(sevRuns) == 0 {
 					if err := sess.PrefetchSeverityText(minDoc, maxDoc, true); err != nil {
 						return err
@@ -1883,8 +1906,8 @@ func (s *Server) execGroupByNoIndex(
 				return nil
 
 			case "ScopeName":
-				dict := sp.cols.Footer.ScopeNameDict
-				scopeRuns := sp.cols.Footer.ScopeRuns
+				dict := sp.cols.scopeNameDict
+				scopeRuns := sp.cols.scopeDocRuns
 				if len(scopeRuns) == 0 {
 					if err := sess.PrefetchScopeName(minDoc, maxDoc, true); err != nil {
 						return err
@@ -1961,8 +1984,8 @@ func (s *Server) execGroupByNoIndex(
 				return nil
 
 			case "minute":
-				minRuns := sp.cols.Footer.MinuteRuns
-				baseMin := sp.cols.Footer.BaseMinute
+				minRuns := sp.cols.minuteDocRuns
+				baseMin := sp.cols.baseMinute
 				localMin := make(map[uint32]uint64, 32)
 				minCur := 0
 				err := scanBodyBlocksChunked(sp.cols, matcher, minDoc, maxDoc, hasMinTs, minTs, hasMaxTs, maxTs,
@@ -1985,7 +2008,7 @@ func (s *Server) execGroupByNoIndex(
 									return false, err
 								}
 								if hits > 0 {
-									localMin[uint32(baseMin+int64(minRuns[minCur].MinOffset))] += hits
+									localMin[uint32(baseMin+int64(minRuns[minCur].Bucket))] += hits
 								}
 								return true, nil
 							}
@@ -2053,10 +2076,10 @@ func (s *Server) execGroupByNoIndex(
 		}
 
 		if len(q.GroupBy) == 2 && q.GroupBy[0] == "SeverityText" && q.GroupBy[1] == "ScopeName" {
-			sevDict := sp.cols.Footer.SeverityTextDict
-			scopeDict := sp.cols.Footer.ScopeNameDict
-			sevRuns := sp.cols.Footer.SeverityRuns
-			scopeRuns := sp.cols.Footer.ScopeRuns
+			sevDict := sp.cols.sevTextDict
+			scopeDict := sp.cols.scopeNameDict
+			sevRuns := sp.cols.severityDocRuns
+			scopeRuns := sp.cols.scopeDocRuns
 			if len(sevRuns) == 0 {
 				if err := sess.PrefetchSeverityText(minDoc, maxDoc, true); err != nil {
 					return err
@@ -2102,8 +2125,8 @@ func (s *Server) execGroupByNoIndex(
 								return false, err
 							}
 							if hits > 0 {
-								sevID := uint32(sevRuns[sevCur].DictID)
-								scID := uint32(scopeRuns[scopeCur].DictID)
+								sevID := sevRuns[sevCur].Bucket
+								scID := scopeRuns[scopeCur].Bucket
 								if dense != nil {
 									dense[sevID*scopeLen+scID] += hits
 								} else {
@@ -2317,13 +2340,13 @@ func (s *Server) execRecentNoIndex(
 			matcher.initState(&st)
 
 			h := make(recentMinHeap, 0, limit+1)
-			bodyBlkRows := sp.cols.Footer.BodyBlockRows
-			bodyBlocks := sp.cols.Footer.BodyBlocks
-			fastBlkRows := sp.cols.Footer.FastBlockRows
+			blkRows := sp.cols.blockRows
+			bodyBlocks := sp.cols.bodyBlocks
 
 			cachedBlk := -1
 			cachedRaw := getPooledBytes(&noIdxRawPool, 512<<10)
 			defer func() { putPooledBytes(&noIdxRawPool, cachedRaw, 4<<20) }()
+			var cachedPayload []byte
 			cachedLower := getPooledBytes(&noIdxLowerPool, 512<<10)
 			defer func() { putPooledBytes(&noIdxLowerPool, cachedLower, 4<<20) }()
 			cachedHasHigh := false
@@ -2335,21 +2358,22 @@ func (s *Server) execRecentNoIndex(
 
 			readBodyBlk := func(bi, maxBlk int) ([]byte, []byte, bool, bool, error) {
 				if bi == cachedBlk {
-					return cachedRaw, cachedLower, cachedHasHigh, cachedMayMatch, nil
+					return cachedPayload, cachedLower, cachedHasHigh, cachedMayMatch, nil
 				}
 				if bi < winFirstBlk || bi > winLastBlk {
 					const maxWinBlks = 16
 					const maxWinBytes = 512 << 10
 					winFirstBlk = bi
-					winBaseOff = bodyBlocks[bi].Offset
+					winBaseOff = int64(bodyBlocks[bi].Offset)
 					endOff := winBaseOff + int64(bodyBlocks[bi].Length)
 					last := bi
 					for nb := bi + 1; nb <= maxBlk && (nb-bi) < maxWinBlks; nb++ {
 						nref := bodyBlocks[nb]
-						if nref.Offset != endOff || (nref.Offset+int64(nref.Length)-winBaseOff) > maxWinBytes {
+						nOff := int64(nref.Offset)
+						if nOff != endOff || (nOff+int64(nref.Length)-winBaseOff) > maxWinBytes {
 							break
 						}
-						endOff = nref.Offset + int64(nref.Length)
+						endOff = nOff + int64(nref.Length)
 						last = nb
 					}
 					winLastBlk = last
@@ -2365,24 +2389,25 @@ func (s *Server) execRecentNoIndex(
 					}
 				}
 				ref := bodyBlocks[bi]
-				rel := int(ref.Offset - winBaseOff)
+				rel := int(int64(ref.Offset) - winBaseOff)
 				comp := winBuf[rel : rel+int(ref.Length)]
-				raw, err := decodeBlock(sp.cols.Footer.BodyCodec, comp, cachedRaw)
+				backing, payload, err := decodeBodySplitBlock(cachedRaw, ref, comp)
 				if err != nil {
 					return nil, nil, false, false, err
 				}
 				cachedBlk = bi
-				cachedRaw = raw
+				cachedRaw = backing
+				cachedPayload = payload
 				cachedMayMatch = true
 				if matcher.asciiFast {
-					cachedLower, cachedHasHigh = toLowerASCIIBlock(cachedLower, raw)
+					cachedLower, cachedHasHigh = toLowerASCIIBlock(cachedLower, payload)
 					if needPrefilter {
 						if ok, _ := matcher.blockPrefilter(cachedLower); !ok {
 							cachedMayMatch = false
 						}
 					}
 				}
-				return cachedRaw, cachedLower, cachedHasHigh, cachedMayMatch, nil
+				return cachedPayload, cachedLower, cachedHasHigh, cachedMayMatch, nil
 			}
 
 			for _, sl := range slices {
@@ -2391,10 +2416,10 @@ func (s *Server) execRecentNoIndex(
 				}
 				if matcher.matchAll {
 					for docID := sl.MinDoc; docID < sl.MaxDoc; docID++ {
-						if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(sp.cols.Footer.TsBlocks) > 0 {
-							m := sp.cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+						if (hasMinTs || hasMaxTs) && blkRows > 0 && len(sp.cols.tsBlocks) > 0 {
+							m := sp.cols.tsBlockMatch(int(docID/blkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 							if m < 0 {
-								nextDoc := (docID/fastBlkRows + 1) * fastBlkRows
+								nextDoc := (docID/blkRows + 1) * blkRows
 								if nextDoc > docID {
 									docID = nextDoc - 1
 								}
@@ -2433,16 +2458,16 @@ func (s *Server) execRecentNoIndex(
 					continue
 				}
 
-				firstBlk := int(sl.MinDoc / bodyBlkRows)
-				lastBlk := int((sl.MaxDoc - 1) / bodyBlkRows)
+				firstBlk := int(sl.MinDoc / blkRows)
+				lastBlk := int((sl.MaxDoc - 1) / blkRows)
 				if lastBlk >= len(bodyBlocks) {
 					lastBlk = len(bodyBlocks) - 1
 				}
 				sliceDone := false
 				for bi := firstBlk; bi <= lastBlk && !sliceDone; bi++ {
-					blkStart := uint32(bi) * bodyBlkRows
-					if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(sp.cols.Footer.TsBlocks) > 0 {
-						if sp.cols.tsBlockMatch(int(blkStart/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
+					blkStart := uint32(bi) * blkRows
+					if (hasMinTs || hasMaxTs) && len(sp.cols.tsBlocks) > 0 {
+						if sp.cols.tsBlockMatch(bi, hasMinTs, minTs, hasMaxTs, maxTs) < 0 {
 							continue
 						}
 					}
@@ -2467,9 +2492,9 @@ func (s *Server) execRecentNoIndex(
 					if !mayMatch {
 						continue
 					}
-					blkCnt := int(bodyBlkRows)
-					if blkStart+uint32(blkCnt) > sp.cols.Footer.RowCount {
-						blkCnt = int(sp.cols.Footer.RowCount - blkStart)
+					blkCnt := int(blkRows)
+					if blkStart+uint32(blkCnt) > sp.cols.rowCount {
+						blkCnt = int(sp.cols.rowCount - blkStart)
 					}
 					pos := 0
 					rawLen := len(raw)
@@ -2654,12 +2679,12 @@ func (s *Server) execRecentNoIndex(
 		matcher.initState(&st)
 
 		if matcher.matchAll {
-			fastBlkRows := sp.cols.Footer.FastBlockRows
+			blkRows := sp.cols.blockRows
 			for docID := minDoc; docID < maxDoc && len(winners) < limit; docID++ {
 				if needTsCheck {
-					m := sp.cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+					m := sp.cols.tsBlockMatch(int(docID/blkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 					if m < 0 {
-						nextDoc := (docID/fastBlkRows + 1) * fastBlkRows
+						nextDoc := (docID/blkRows + 1) * blkRows
 						if nextDoc > docID {
 							docID = nextDoc - 1
 						}
@@ -2691,11 +2716,10 @@ func (s *Server) execRecentNoIndex(
 			continue
 		}
 
-		bodyBlkRows := sp.cols.Footer.BodyBlockRows
-		bodyBlocks := sp.cols.Footer.BodyBlocks
-		fastBlkRows := sp.cols.Footer.FastBlockRows
-		firstBlk := int(minDoc / bodyBlkRows)
-		lastBlk := int((maxDoc - 1) / bodyBlkRows)
+		blkRows := sp.cols.blockRows
+		bodyBlocks := sp.cols.bodyBlocks
+		firstBlk := int(minDoc / blkRows)
+		lastBlk := int((maxDoc - 1) / blkRows)
 		if lastBlk >= len(bodyBlocks) {
 			lastBlk = len(bodyBlocks) - 1
 		}
@@ -2704,10 +2728,10 @@ func (s *Server) execRecentNoIndex(
 		var winBaseOff int64
 		var scanErr error
 		for bi := firstBlk; bi <= lastBlk && len(winners) < limit; bi++ {
-			blkStart := uint32(bi) * bodyBlkRows
+			blkStart := uint32(bi) * blkRows
 			tsMatch := 1
-			if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(sp.cols.Footer.TsBlocks) > 0 {
-				tsMatch = sp.cols.tsBlockMatch(int(blkStart/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+			if (hasMinTs || hasMaxTs) && len(sp.cols.tsBlocks) > 0 {
+				tsMatch = sp.cols.tsBlockMatch(bi, hasMinTs, minTs, hasMaxTs, maxTs)
 				if tsMatch < 0 {
 					continue
 				}
@@ -2716,15 +2740,16 @@ func (s *Server) execRecentNoIndex(
 				const maxWinBlks = 16
 				const maxWinBytes = 512 << 10
 				winFirstBlk = bi
-				winBaseOff = bodyBlocks[bi].Offset
+				winBaseOff = int64(bodyBlocks[bi].Offset)
 				endOff := winBaseOff + int64(bodyBlocks[bi].Length)
 				last := bi
 				for nb := bi + 1; nb <= lastBlk && (nb-bi) < maxWinBlks; nb++ {
 					nref := bodyBlocks[nb]
-					if nref.Offset != endOff || (nref.Offset+int64(nref.Length)-winBaseOff) > maxWinBytes {
+					nOff := int64(nref.Offset)
+					if nOff != endOff || (nOff+int64(nref.Length)-winBaseOff) > maxWinBytes {
 						break
 					}
-					endOff = nref.Offset + int64(nref.Length)
+					endOff = nOff + int64(nref.Length)
 					last = nb
 				}
 				winLastBlk = last
@@ -2740,37 +2765,38 @@ func (s *Server) execRecentNoIndex(
 				}
 			}
 			ref := bodyBlocks[bi]
-			rel := int(ref.Offset - winBaseOff)
+			rel := int(int64(ref.Offset) - winBaseOff)
 			comp := winBuf[rel : rel+int(ref.Length)]
+			var payload []byte
 			var err error
-			rawBuf, err = decodeBlock(sp.cols.Footer.BodyCodec, comp, rawBuf)
+			rawBuf, payload, err = decodeBodySplitBlock(rawBuf, ref, comp)
 			if err != nil {
 				scanErr = err
 				break
 			}
 			var hasHigh bool
 			if matcher.asciiFast {
-				lowerBuf, hasHigh = toLowerASCIIBlock(lowerBuf, rawBuf)
+				lowerBuf, hasHigh = toLowerASCIIBlock(lowerBuf, payload)
 				if needPrefilter {
 					if ok, _ := matcher.blockPrefilter(lowerBuf); !ok {
 						continue
 					}
 				}
 			}
-			blkCnt := int(bodyBlkRows)
-			if blkStart+uint32(blkCnt) > sp.cols.Footer.RowCount {
-				blkCnt = int(sp.cols.Footer.RowCount - blkStart)
+			blkCnt := int(blkRows)
+			if blkStart+uint32(blkCnt) > sp.cols.rowCount {
+				blkCnt = int(sp.cols.rowCount - blkStart)
 			}
 			pos := 0
-			rawLen := len(rawBuf)
+			rawLen := len(payload)
 			for i := 0; i < blkCnt && len(winners) < limit; i++ {
 				var l uint64
-				if b := rawBuf[pos]; b < 0x80 {
+				if b := payload[pos]; b < 0x80 {
 					l = uint64(b)
 					pos++
 				} else {
 					var n int
-					l, n = binary.Uvarint(rawBuf[pos:])
+					l, n = binary.Uvarint(payload[pos:])
 					if n <= 0 {
 						scanErr = errors.New("corrupt body varint")
 						break
@@ -2784,7 +2810,7 @@ func (s *Server) execRecentNoIndex(
 				}
 				docID := blkStart + uint32(i)
 				if docID >= minDoc && docID < maxDoc {
-					if matcher.MatchPrelowered(rawBuf[pos:end], lowerBuf[pos:end], hasHigh, &st) {
+					if matcher.MatchPrelowered(payload[pos:end], lowerBuf[pos:end], hasHigh, &st) {
 						if needSev {
 							sev, ok := sess.SeverityNumber(docID)
 							if !ok || sev < minSev {
@@ -2808,7 +2834,7 @@ func (s *Server) execRecentNoIndex(
 							docID:   docID,
 							ts:      ts,
 							hasTs:   hasTs,
-							body:    string(rawBuf[pos:end]),
+							body:    string(payload[pos:end]),
 							hasBody: true,
 						})
 					}

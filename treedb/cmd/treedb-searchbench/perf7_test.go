@@ -2,49 +2,37 @@ package main
 
 import (
 	"bytes"
-	"sort"
+	"io"
+	"sync/atomic"
 	"testing"
 )
 
-func buildTestClusteredCols(t *testing.T, input []OTelRow) (*ColsReader, []compactRow) {
+type countingReaderAt struct {
+	ra    io.ReaderAt
+	calls atomic.Int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls.Add(1)
+	return c.ra.ReadAt(p, off)
+}
+
+func buildTestClusteredCols(t *testing.T, input []OTelRow) (*ColsReader, []OTelRow, *countingReaderAt) {
 	t.Helper()
-	sb := newSplitBuffer(len(input))
-	var keyBuf []string
-	for i := range input {
-		keyBuf = sb.addRow(&input[i], keyBuf)
-	}
-	svcRank := buildLexRank(sb.services)
-	sevRank := buildLexRank(sb.sevTexts)
-	scopeRank := buildLexRank(sb.scopes)
-	rows := sb.rows
-	sort.Slice(rows, func(i, j int) bool {
-		ri, rj := svcRank[rows[i].ServiceID], svcRank[rows[j].ServiceID]
-		if ri != rj {
-			return ri < rj
-		}
-		mi, mj := tsToMinute(rows[i].Timestamp), tsToMinute(rows[j].Timestamp)
-		if mi != mj {
-			return mi > mj
-		}
-		si, sj := sevRank[rows[i].SevTextID], sevRank[rows[j].SevTextID]
-		if si != sj {
-			return si < sj
-		}
-		sci, scj := scopeRank[rows[i].ScopeID], scopeRank[rows[j].ScopeID]
-		if sci != scj {
-			return sci < scj
-		}
-		return rows[i].Timestamp > rows[j].Timestamp
-	})
-	colsBytes, _, _, _, _, err := writeColsAndExtra(sb)
+	rows := make([]OTelRow, len(input))
+	copy(rows, input)
+	sortOTelRowsClustered(rows)
+	colsBytes, _, _, _, _, err := writeColsAndExtra(rows)
 	if err != nil {
 		t.Fatalf("writeColsAndExtra: %v", err)
 	}
-	cr, err := OpenColsReader(bytes.NewReader(colsBytes), int64(len(colsBytes)))
+	cra := &countingReaderAt{ra: bytes.NewReader(colsBytes)}
+	cr, err := OpenColsReader(cra, int64(len(colsBytes)))
 	if err != nil {
 		t.Fatalf("OpenColsReader: %v", err)
 	}
-	return cr, rows
+	cra.calls.Store(0)
+	return cr, rows, cra
 }
 
 func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
@@ -63,13 +51,11 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 		{Timestamp: nextMin + 25_000_000_000, ServiceName: "frontend", SeverityText: "INFO", SeverityNumber: 9, ScopeName: "s1", Body: "fi1"},
 		{Timestamp: nextMin + 35_000_000_000, ServiceName: "frontend", SeverityText: "DEBUG", SeverityNumber: 5, ScopeName: "s1", Body: "fd1"},
 	}
-	cr, rows := buildTestClusteredCols(t, cleanInput)
+	cr, rows, cra := buildTestClusteredCols(t, cleanInput)
 
-	// Verify SevTextMinNum / SevTextMaxNum round-trip.
-	if len(cr.Footer.SevTextMinNum) != len(cr.Footer.SeverityTextDict) ||
-		len(cr.Footer.SevTextMaxNum) != len(cr.Footer.SeverityTextDict) {
-		t.Fatalf("SevTextMinNum/MaxNum length mismatch: min=%d max=%d dict=%d",
-			len(cr.Footer.SevTextMinNum), len(cr.Footer.SevTextMaxNum), len(cr.Footer.SeverityTextDict))
+	// Verify DictUint8Bounds round-trip.
+	if len(cr.sevTextBounds) != len(cr.sevTextDict) {
+		t.Fatalf("sevTextBounds length mismatch: bounds=%d dict=%d", len(cr.sevTextBounds), len(cr.sevTextDict))
 	}
 	wantBounds := map[string][2]uint8{
 		"TRACE": {1, 1},
@@ -79,14 +65,14 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 		"ERROR": {17, 17},
 		"FATAL": {21, 21},
 	}
-	for id, lbl := range cr.Footer.SeverityTextDict {
+	for id, lbl := range cr.sevTextDict {
 		wb, ok := wantBounds[lbl]
 		if !ok {
 			t.Fatalf("unexpected severity label %q", lbl)
 		}
-		if cr.Footer.SevTextMinNum[id] != wb[0] || cr.Footer.SevTextMaxNum[id] != wb[1] {
-			t.Fatalf("label %q bounds=[%d,%d] want [%d,%d]",
-				lbl, cr.Footer.SevTextMinNum[id], cr.Footer.SevTextMaxNum[id], wb[0], wb[1])
+		ub := cr.sevTextBounds[id]
+		if !ub.Valid || ub.Min != wb[0] || ub.Max != wb[1] {
+			t.Fatalf("label %q bounds=%+v want [%d,%d]", lbl, ub, wb[0], wb[1])
 		}
 	}
 
@@ -131,7 +117,7 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 
 	// Fallback when ScopeRuns is omitted still prunes < minSeverity and sets sevExactSatisfied=true.
 	crNoScope := *cr
-	crNoScope.Footer.ScopeRuns = nil
+	crNoScope.scopeDocRuns = nil
 	slicesNoScope, monoNoScope, exactNoScope := crNoScope.BuildMonotonicSlices("", false, 0, false, 0, 13)
 	if monoNoScope {
 		t.Fatalf("expected monotonic=false when ScopeRuns omitted")
@@ -159,11 +145,12 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 		{Timestamp: base + 30_000_000_000, ServiceName: "checkout", SeverityText: "CUSTOM", SeverityNumber: 17, ScopeName: "s1", Body: "c2"},
 		{Timestamp: base + 40_000_000_000, ServiceName: "checkout", SeverityText: "ERROR", SeverityNumber: 17, ScopeName: "s1", Body: "e1"},
 	}
-	crMix, mixRows := buildTestClusteredCols(t, mixedInput)
-	for id, lbl := range crMix.Footer.SeverityTextDict {
+	crMix, mixRows, _ := buildTestClusteredCols(t, mixedInput)
+	for id, lbl := range crMix.sevTextDict {
 		if lbl == "CUSTOM" {
-			if crMix.Footer.SevTextMinNum[id] != 9 || crMix.Footer.SevTextMaxNum[id] != 17 {
-				t.Fatalf("CUSTOM bounds=[%d,%d] want [9,17]", crMix.Footer.SevTextMinNum[id], crMix.Footer.SevTextMaxNum[id])
+			ub := crMix.sevTextBounds[id]
+			if !ub.Valid || ub.Min != 9 || ub.Max != 17 {
+				t.Fatalf("CUSTOM bounds=%+v want [9,17]", ub)
 			}
 		}
 	}
@@ -183,23 +170,23 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 			if !ok {
 				t.Fatalf("SeverityTextID(%d) failed", docID)
 			}
-			if crMix.Footer.SeverityTextDict[sevID] == "INFO" {
+			if crMix.sevTextDict[sevID] == "INFO" {
 				t.Fatalf("INFO doc %d should have been skipped", docID)
 			}
 			mixCovered++
 		}
 	}
-	if mixCovered != 3 { // 2 CUSTOM + 1 ERROR
+	if mixCovered != 3 {
 		t.Fatalf("mixCovered=%d want 3 (2 CUSTOM + 1 ERROR)", mixCovered)
 	}
 
 	// At minSeverity=9: INFO=[9,9], CUSTOM=[9,17], ERROR=[17,17] -> all min >= 9 -> sevExactSatisfied=true!
 	_, _, mixExact9 := crMix.BuildMonotonicSlices("", false, 0, false, 0, 9)
 	if !mixExact9 {
-		t.Fatalf("expected sevExactSatisfied=true at minSeverity=9 when all MinNum >= 9")
+		t.Fatalf("expected sevExactSatisfied=true at minSeverity=9 when all Min >= 9")
 	}
 
-	// Verify buildSplitExecOpts skips frontend (all < 13) and avoids reading SevNumBlocks on clean labels.
+	// Verify buildSplitExecOpts skips frontend (all < 13) and executes with 0 ReadAt calls on clean labels.
 	{
 		sess := cr.NewQuerySession()
 		defer sess.Close()
@@ -209,6 +196,7 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 		}
 	}
 	{
+		cra.calls.Store(0)
 		sess := cr.NewQuerySession()
 		defer sess.Close()
 		opts, ok := buildSplitExecOpts(cr, sess, &QuerySpec{MinSeverity: 13}, false, 0, false, 0)
@@ -216,7 +204,7 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 			t.Fatalf("expected buildSplitExecOpts ok=true for cleanInput at minSeverity=13")
 		}
 		matched := 0
-		maxDoc := cr.Footer.RowCount
+		maxDoc := cr.rowCount
 		if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
 			maxDoc = opts.MaxDoc
 		}
@@ -228,11 +216,11 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 		if matched != wantEligible {
 			t.Fatalf("buildSplitExecOpts clean matched=%d want %d", matched, wantEligible)
 		}
-		if len(sess.sevNumBlocks) != 0 {
-			t.Fatalf("expected 0 SevNumBlocks reads on clean labels, got %d", len(sess.sevNumBlocks))
+		if gotReads := cra.calls.Load(); gotReads != 0 {
+			t.Fatalf("expected 0 ReadAt calls on clean labels, got %d", gotReads)
 		}
 	}
-	// Verify buildSplitExecOpts falls back to SevNumBlocks on mixed CUSTOM label and matches exact docs.
+	// Verify buildSplitExecOpts falls back to SeverityNumber blocks on mixed CUSTOM label and matches exact docs.
 	{
 		sess := crMix.NewQuerySession()
 		defer sess.Close()
@@ -241,7 +229,7 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 			t.Fatalf("expected buildSplitExecOpts ok=true for mixedInput at minSeverity=13")
 		}
 		matched := 0
-		maxDoc := crMix.Footer.RowCount
+		maxDoc := crMix.rowCount
 		if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
 			maxDoc = opts.MaxDoc
 		}
@@ -253,7 +241,7 @@ func TestSevTextBoundsAndMonotonicSlicePruning(t *testing.T) {
 				matched++
 			}
 		}
-		if matched != 2 { // 1 CUSTOM(17) + 1 ERROR(17)
+		if matched != 2 {
 			t.Fatalf("buildSplitExecOpts mixed matched=%d want 2", matched)
 		}
 	}

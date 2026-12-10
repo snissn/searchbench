@@ -2,18 +2,15 @@ package main
 
 import (
 	"bytes"
-	"sort"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
 
 func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
-	sb := newSplitBuffer(64)
-	// Two services, two minutes, multiple severities & scopes, unsorted timestamps inside same minute.
 	base := int64(1758585600_000000000) // minute M
 	nextMin := base + 60_000_000_000    // minute M+1
-	input := []OTelRow{
+	rows := []OTelRow{
 		{Timestamp: base + 5_000_000_000, ServiceName: "checkout", SeverityText: "ERROR", ScopeName: "s2", Body: "err1"},
 		{Timestamp: base + 55_000_000_000, ServiceName: "checkout", SeverityText: "INFO", ScopeName: "s1", Body: "info1"},
 		{Timestamp: base + 10_000_000_000, ServiceName: "checkout", SeverityText: "ERROR", ScopeName: "s2", Body: "err2"},
@@ -22,37 +19,9 @@ func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
 		{Timestamp: nextMin + 30_000_000_000, ServiceName: "frontend", SeverityText: "ERROR", ScopeName: "s1", Body: "fe1"},
 		{Timestamp: base + 40_000_000_000, ServiceName: "frontend", SeverityText: "INFO", ScopeName: "s2", Body: "fe2"},
 	}
-	var keyBuf []string
-	for i := range input {
-		keyBuf = sb.addRow(&input[i], keyBuf)
-	}
+	sortOTelRowsClustered(rows)
 
-	// Sort with clustered order (ServiceName, minute DESC, SeverityText, ScopeName, Timestamp DESC).
-	svcRank := buildLexRank(sb.services)
-	sevRank := buildLexRank(sb.sevTexts)
-	scopeRank := buildLexRank(sb.scopes)
-	rows := sb.rows
-	sort.Slice(rows, func(i, j int) bool {
-		ri, rj := svcRank[rows[i].ServiceID], svcRank[rows[j].ServiceID]
-		if ri != rj {
-			return ri < rj
-		}
-		mi, mj := tsToMinute(rows[i].Timestamp), tsToMinute(rows[j].Timestamp)
-		if mi != mj {
-			return mi > mj
-		}
-		si, sj := sevRank[rows[i].SevTextID], sevRank[rows[j].SevTextID]
-		if si != sj {
-			return si < sj
-		}
-		sci, scj := scopeRank[rows[i].ScopeID], scopeRank[rows[j].ScopeID]
-		if sci != scj {
-			return sci < scj
-		}
-		return rows[i].Timestamp > rows[j].Timestamp
-	})
-
-	colsBytes, _, _, _, _, err := writeColsAndExtra(sb)
+	colsBytes, _, _, _, _, err := writeColsAndExtra(rows)
 	if err != nil {
 		t.Fatalf("writeColsAndExtra: %v", err)
 	}
@@ -60,11 +29,11 @@ func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenColsReader: %v", err)
 	}
-	if cr.Footer.SortMode != colsSortModeClustered {
-		t.Fatalf("SortMode=%q want %q", cr.Footer.SortMode, colsSortModeClustered)
+	if !cr.clustered {
+		t.Fatalf("expected clustered=true")
 	}
-	if len(cr.Footer.SeverityRuns) == 0 || len(cr.Footer.ScopeRuns) == 0 {
-		t.Fatalf("expected non-empty SeverityRuns (%d) and ScopeRuns (%d)", len(cr.Footer.SeverityRuns), len(cr.Footer.ScopeRuns))
+	if len(cr.severityDocRuns) == 0 || len(cr.scopeDocRuns) == 0 {
+		t.Fatalf("expected non-empty SeverityRuns (%d) and ScopeRuns (%d)", len(cr.severityDocRuns), len(cr.scopeDocRuns))
 	}
 
 	// Verify every monotonic slice has strictly non-increasing Timestamp and sound MaxScore.
@@ -102,7 +71,7 @@ func TestClusteredRunsAndMonotonicSlices(t *testing.T) {
 	}
 
 	// Verify fallback when ScopeRuns is omitted returns monotonic=false and covers all docs.
-	cr.Footer.ScopeRuns = nil
+	cr.scopeDocRuns = nil
 	slices2, monotonic2, _ := cr.BuildMonotonicSlices("", false, 0, false, 0, 0)
 	if monotonic2 {
 		t.Fatalf("expected monotonic=false when ScopeRuns omitted")

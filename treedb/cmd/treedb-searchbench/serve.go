@@ -74,32 +74,23 @@ func (s *Server) reload(ctx context.Context) error {
 
 	anyNoIndex := s.forceNoIdx
 	err = handle.ForEachSplitParallel(ctx, splits, s.concurrency, func(_ context.Context, e *objstore.SplitEntry) error {
-		colsRA, ok := e.AssetReader("cols.tca")
+		colsRA, ok := e.AssetReader(objstore.ColumnSplitAssetName)
 		if !ok {
-			return fmt.Errorf("split %s missing cols.tca asset", e.Descriptor.SplitID)
+			return fmt.Errorf("split %s missing %s asset", e.Descriptor.SplitID, objstore.ColumnSplitAssetName)
 		}
-		textRA, hasText := e.AssetReader("text_v3.tca")
+		_, hasText := e.AssetReader(objstore.TextV3AssetName)
 		splitNoIdx := s.forceNoIdx || !hasText || e.Descriptor.CustomMeta["no_index"] == "true"
-		var textSize, colsSize int64
-		for _, a := range e.Descriptor.Assets {
-			switch a.Path {
-			case "text_v3.tca":
-				textSize = a.Bytes
-			case "cols.tca":
-				colsSize = a.Bytes
-			}
-		}
 		var tr *collections.TextV3Reader
 		if !splitNoIdx {
 			var err error
-			tr, err = collections.OpenTextV3Reader(textRA, textSize)
+			tr, err = objstore.OpenSplitTextV3(e, "")
 			if err != nil {
-				return fmt.Errorf("split %s open text_v3.tca: %w", e.Descriptor.SplitID, err)
+				return fmt.Errorf("split %s open %s: %w", e.Descriptor.SplitID, objstore.TextV3AssetName, err)
 			}
 		}
-		cr, err := OpenColsReader(colsRA, colsSize)
+		cr, err := OpenColsReader(colsRA, colsRA.Size())
 		if err != nil {
-			return fmt.Errorf("split %s open cols.tca: %w", e.Descriptor.SplitID, err)
+			return fmt.Errorf("split %s open %s: %w", e.Descriptor.SplitID, objstore.ColumnSplitAssetName, err)
 		}
 		om.Lock()
 		if splitNoIdx {

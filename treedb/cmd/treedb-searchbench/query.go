@@ -253,8 +253,8 @@ func buildSplitExecOpts(
 	hasMaxTs bool, maxTs int64,
 ) (collections.TextV3ExecOptions, bool) {
 	var opts collections.TextV3ExecOptions
-	rangeMinTs := cols.Footer.MinTimestamp
-	rangeMaxTs := cols.Footer.MaxTimestamp
+	rangeMinTs := cols.minTimestamp
+	rangeMaxTs := cols.maxTimestamp
 
 	if q.Service != "" {
 		sr, ok := cols.ServiceRange(q.Service)
@@ -274,9 +274,9 @@ func buildSplitExecOpts(
 		rangeMaxTs = sr.MaxTs
 	}
 
-	if (hasMinTs || hasMaxTs) && cols.Footer.RowCount > 0 && len(cols.Footer.TsBlocks) > 0 {
+	if (hasMinTs || hasMaxTs) && cols.rowCount > 0 && len(cols.tsBlocks) > 0 {
 		curMin := opts.MinDoc
-		curMax := cols.Footer.RowCount
+		curMax := cols.rowCount
 		if opts.HasMaxDoc {
 			curMax = opts.MaxDoc
 		}
@@ -284,7 +284,7 @@ func buildSplitExecOpts(
 		if !ok {
 			return opts, false
 		}
-		if newMin > 0 || newMax < cols.Footer.RowCount || opts.HasMaxDoc {
+		if newMin > 0 || newMax < cols.rowCount || opts.HasMaxDoc {
 			opts.MinDoc = newMin
 			opts.MaxDoc = newMax
 			opts.HasMaxDoc = true
@@ -293,9 +293,9 @@ func buildSplitExecOpts(
 
 	needTsCheck := (hasMinTs && rangeMinTs < minTs) || (hasMaxTs && rangeMaxTs > maxTs)
 	needSevCheck := q.MinSeverity > 0
-	if needSevCheck && cols.Footer.RowCount > 0 {
+	if needSevCheck && cols.rowCount > 0 {
 		curMin := opts.MinDoc
-		curMax := cols.Footer.RowCount
+		curMax := cols.rowCount
 		if opts.HasMaxDoc {
 			curMax = opts.MaxDoc
 		}
@@ -303,7 +303,7 @@ func buildSplitExecOpts(
 		if !sevOK {
 			return opts, false
 		}
-		if newMin > 0 || newMax < cols.Footer.RowCount || opts.HasMaxDoc {
+		if newMin > 0 || newMax < cols.rowCount || opts.HasMaxDoc {
 			opts.MinDoc = newMin
 			opts.MaxDoc = newMax
 			opts.HasMaxDoc = true
@@ -312,24 +312,23 @@ func buildSplitExecOpts(
 			needSevCheck = false
 		}
 	}
-	fastBlkRows := cols.Footer.FastBlockRows
+	blkRows := cols.blockRows
 
 	if needTsCheck || needSevCheck {
 		minSev := uint8(q.MinSeverity)
-		useSevRuns := needSevCheck && cols.hasSevNumBounds() && len(cols.Footer.SeverityRuns) > 0
-		sevMinNum := cols.Footer.SevTextMinNum
-		sevMaxNum := cols.Footer.SevTextMaxNum
+		useSevRuns := needSevCheck && cols.hasSevNumBounds() && len(cols.severityDocRuns) > 0
+		sevBounds := cols.sevTextBounds
 		checkSev := func(docID uint32) bool {
 			if useSevRuns {
 				sevTextID, ok := sess.SeverityTextID(docID)
 				if !ok {
 					return false
 				}
-				if int(sevTextID) < len(sevMaxNum) {
-					if sevMaxNum[sevTextID] < minSev {
+				if int(sevTextID) < len(sevBounds) && sevBounds[sevTextID].Valid {
+					if sevBounds[sevTextID].Max < minSev {
 						return false
 					}
-					if sevMinNum[sevTextID] >= minSev {
+					if sevBounds[sevTextID].Min >= minSev {
 						return true
 					}
 				}
@@ -338,8 +337,8 @@ func buildSplitExecOpts(
 			return ok && sev >= minSev
 		}
 		opts.Filter = func(docID uint32) bool {
-			if needTsCheck && fastBlkRows > 0 && len(cols.Footer.TsBlocks) > 0 {
-				m := cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+			if needTsCheck && blkRows > 0 && len(cols.tsBlocks) > 0 {
+				m := cols.tsBlockMatch(int(docID/blkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 				if m < 0 {
 					return false
 				}
@@ -432,6 +431,7 @@ func (s *Server) execCount(
 //     CountWithOptions directly (zero per-doc callback).
 //   - Otherwise it scans MinuteRuns via a monotonic cursor (ready to swap to
 //     TextV3Reader.GroupByCountRLE once gomap Perf5 lands).
+//
 // Older splits without MinuteRuns fall back to PrefetchMinute + MinuteBucket.
 func execGroupByMinuteSplit(
 	sp *openedSplit,
@@ -439,17 +439,16 @@ func execGroupByMinuteSplit(
 	expr collections.TextV3Expr,
 	opts collections.TextV3ExecOptions,
 ) (map[uint32]uint64, error) {
-	if runs := sp.cols.Footer.MinuteRuns; len(runs) > 0 {
-		baseMin := sp.cols.Footer.BaseMinute
+	if runs := sp.cols.minuteDocRuns; len(runs) > 0 {
+		baseMin := sp.cols.baseMinute
 		minDoc := opts.MinDoc
-		maxDoc := sp.cols.Footer.RowCount
+		maxDoc := sp.cols.rowCount
 		if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
 			maxDoc = opts.MaxDoc
 		}
 		if maxDoc <= minDoc {
 			return nil, nil
 		}
-		// Check if [minDoc, maxDoc) lies within a single MinuteRun.
 		firstRun := 0
 		if len(runs) > 1 && minDoc > 0 {
 			firstRun = sort.Search(len(runs), func(i int) bool {
@@ -477,12 +476,11 @@ func execGroupByMinuteSplit(
 				return nil, nil
 			}
 			return map[uint32]uint64{
-				uint32(baseMin + int64(runs[firstRun].MinOffset)): c,
+				uint32(baseMin + int64(runs[firstRun].Bucket)): c,
 			}, nil
 		}
 
-		// Multi-run split: zero-closure RLE aggregation via GroupByCountRLE (0 S3 GETs).
-		counts, gerr := sp.text.GroupByCountRLE(expr, opts, sp.cols.minuteNumBucket, sp.cols.minuteDocRuns)
+		counts, gerr := sp.text.GroupByCountRLE(expr, opts, sp.cols.minuteNumBucket, runs)
 		if gerr != nil {
 			return nil, gerr
 		}
@@ -498,7 +496,6 @@ func execGroupByMinuteSplit(
 		return m, nil
 	}
 
-	// Backward-compatible fallback for older splits without MinuteRuns.
 	wait := startAsyncPrefetch(func() error {
 		return sess.PrefetchMinute(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
 	})
@@ -531,7 +528,7 @@ func execGroupByDictRLESplit(
 	runs []collections.TextV3DocRun,
 ) ([]uint64, error) {
 	minDoc := opts.MinDoc
-	maxDoc := sp.cols.Footer.RowCount
+	maxDoc := sp.cols.rowCount
 	if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
 		maxDoc = opts.MaxDoc
 	}
@@ -608,11 +605,10 @@ func (s *Server) execGroupBy(
 		if len(q.GroupBy) == 1 {
 			switch q.GroupBy[0] {
 			case "SeverityText":
-				dict := sp.cols.Footer.SeverityTextDict
+				dict := sp.cols.sevTextDict
 				var counts []uint64
 				var gerr error
 				if len(sp.cols.severityDocRuns) > 0 {
-					// 0 S3 GETs on cols.tca via footer SeverityRuns RLE!
 					counts, gerr = execGroupByDictRLESplit(sp, sess, expr, opts, len(dict), sp.cols.severityDocRuns)
 				} else {
 					wait := startAsyncPrefetch(func() error {
@@ -622,21 +618,7 @@ func (s *Server) execGroupBy(
 					if perr := wait(); perr != nil {
 						return perr
 					}
-					if sess.sevTxtFlatU8 != nil && len(dict) <= 256 {
-						counts, gerr = sp.text.GroupByCountDenseU8(expr, opts, len(dict), sess.sevTxtFlatU8, sess.sevTxtFlatBase)
-					} else {
-						base := sess.sevTxtFlatBase
-						flat16 := sess.sevTxtFlatU16
-						counts, gerr = sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
-							if flat16 != nil {
-								idx := docID - base
-								if idx < uint32(len(flat16)) {
-									return uint32(flat16[idx]), true
-								}
-							}
-							return sess.SeverityTextID(docID)
-						})
-					}
+					counts, gerr = sp.text.GroupByCountDense(expr, opts, len(dict), sess.SeverityTextID)
 				}
 				if gerr != nil {
 					return gerr
@@ -654,11 +636,10 @@ func (s *Server) execGroupBy(
 				return nil
 
 			case "ScopeName":
-				dict := sp.cols.Footer.ScopeNameDict
+				dict := sp.cols.scopeNameDict
 				var counts []uint64
 				var gerr error
 				if len(sp.cols.scopeDocRuns) > 0 {
-					// 0 S3 GETs on cols.tca via footer ScopeRuns RLE!
 					counts, gerr = execGroupByDictRLESplit(sp, sess, expr, opts, len(dict), sp.cols.scopeDocRuns)
 				} else {
 					wait := startAsyncPrefetch(func() error {
@@ -668,21 +649,7 @@ func (s *Server) execGroupBy(
 					if perr := wait(); perr != nil {
 						return perr
 					}
-					if sess.scopeFlatU8 != nil && len(dict) <= 256 {
-						counts, gerr = sp.text.GroupByCountDenseU8(expr, opts, len(dict), sess.scopeFlatU8, sess.scopeFlatBase)
-					} else {
-						base := sess.scopeFlatBase
-						flat16 := sess.scopeFlatU16
-						counts, gerr = sp.text.GroupByCountDense(expr, opts, len(dict), func(docID uint32) (uint32, bool) {
-							if flat16 != nil {
-								idx := docID - base
-								if idx < uint32(len(flat16)) {
-									return uint32(flat16[idx]), true
-								}
-							}
-							return sess.ScopeNameID(docID)
-						})
-					}
+					counts, gerr = sp.text.GroupByCountDense(expr, opts, len(dict), sess.ScopeNameID)
 				}
 				if gerr != nil {
 					return gerr
@@ -716,8 +683,8 @@ func (s *Server) execGroupBy(
 		}
 
 		if len(q.GroupBy) == 2 && q.GroupBy[0] == "SeverityText" && q.GroupBy[1] == "ScopeName" {
-			sevDict := sp.cols.Footer.SeverityTextDict
-			scopeDict := sp.cols.Footer.ScopeNameDict
+			sevDict := sp.cols.sevTextDict
+			scopeDict := sp.cols.scopeNameDict
 			scopeLen := uint32(len(scopeDict))
 			denseSize := len(sevDict) * len(scopeDict)
 			if len(sp.cols.severityDocRuns) > 0 && len(sp.cols.scopeDocRuns) > 0 && denseSize > 0 && denseSize <= 65536 {
@@ -744,46 +711,28 @@ func (s *Server) execGroupBy(
 				mu.Unlock()
 				return nil
 			}
-			wait := startAsyncPrefetch(
-				func() error { return sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc) },
-				func() error { return sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc) },
-			)
-			defer wait()
-			var ready bool
-			initFlat := func() bool {
-				if perr := wait(); perr != nil {
-					sess.err = perr
-					return false
+			wait := startAsyncPrefetch(func() error {
+				if err := sess.PrefetchSeverityText(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc); err != nil {
+					return err
 				}
-				ready = true
-				return true
-			}
+				return sess.PrefetchScopeName(opts.MinDoc, opts.MaxDoc, opts.HasMaxDoc)
+			})
+			defer wait()
 			if denseSize > 0 && denseSize <= 65536 {
 				if perr := wait(); perr != nil {
 					return perr
 				}
-				var counts []uint64
-				var gerr error
-				if sess.sevTxtFlatU8 != nil && sess.scopeFlatU8 != nil && len(sevDict) <= 256 && len(scopeDict) <= 256 {
-					counts, gerr = sp.text.GroupByCountDenseU8Pair(
-						expr, opts,
-						len(sevDict), len(scopeDict),
-						sess.sevTxtFlatU8, sess.sevTxtFlatBase,
-						sess.scopeFlatU8, sess.scopeFlatBase,
-					)
-				} else {
-					counts, gerr = sp.text.GroupByCountDense(expr, opts, denseSize, func(docID uint32) (uint32, bool) {
-						sevID, ok := sess.SeverityTextID(docID)
-						if !ok {
-							return 0, false
-						}
-						scID, ok := sess.ScopeNameID(docID)
-						if !ok {
-							return 0, false
-						}
-						return sevID*scopeLen + scID, true
-					})
-				}
+				counts, gerr := sp.text.GroupByCountDense(expr, opts, denseSize, func(docID uint32) (uint32, bool) {
+					sevID, ok := sess.SeverityTextID(docID)
+					if !ok {
+						return 0, false
+					}
+					scID, ok := sess.ScopeNameID(docID)
+					if !ok {
+						return 0, false
+					}
+					return sevID*scopeLen + scID, true
+				})
 				if gerr != nil {
 					return gerr
 				}
@@ -803,10 +752,9 @@ func (s *Server) execGroupBy(
 				return nil
 			}
 			m, gerr := sp.text.GroupByCount(expr, opts, func(docID uint32) (uint32, bool) {
-				if !ready {
-					if !initFlat() {
-						return 0, false
-					}
+				if perr := wait(); perr != nil {
+					sess.err = perr
+					return 0, false
 				}
 				sevID, ok := sess.SeverityTextID(docID)
 				if !ok {
@@ -888,23 +836,20 @@ type recentCandidate struct {
 }
 
 // materializeRecentRows fetches all winning Body (and SeverityText, plus
-// Timestamp when not already known) blocks across winning splits in parallel,
-// coalescing adjacent/nearby blocks into single Range GETs.
+// Timestamp when not already known) blocks across winning splits in parallel
+// via ColumnSplitSession.PrefetchDocIDs (coalesced Range GETs).
 func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, error) {
 	if len(winners) == 0 {
 		return nil, nil
 	}
 
 	type splitBatch struct {
-		splitID     string
-		cols        *ColsReader
-		sess        *ColsQuerySession
-		bodyBlks    []int
-		sevTxtBlks  []int
-		tsBlks      []int
-		bodySpans   []colPrefetchSpan
-		sevTxtSpans []colPrefetchSpan
-		tsSpans     []colPrefetchSpan
+		splitID    string
+		cols       *ColsReader
+		sess       *ColsQuerySession
+		bodyDocs   []uint32
+		sevTxtDocs []uint32
+		tsDocs     []uint32
 	}
 
 	batches := make(map[string]*splitBatch, 8)
@@ -927,80 +872,72 @@ func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, 
 			batchList = append(batchList, b)
 		}
 		if !w.hasBody {
-			b.bodyBlks = append(b.bodyBlks, int(w.docID/b.cols.Footer.BodyBlockRows))
+			b.bodyDocs = append(b.bodyDocs, w.docID)
 		}
-		if len(b.cols.Footer.SeverityRuns) == 0 {
-			b.sevTxtBlks = append(b.sevTxtBlks, int(w.docID/b.cols.dictBlockRows()))
+		if len(b.cols.severityDocRuns) == 0 {
+			b.sevTxtDocs = append(b.sevTxtDocs, w.docID)
 		}
 		if !w.hasTs {
-			b.tsBlks = append(b.tsBlks, int(w.docID/b.cols.Footer.FastBlockRows))
+			b.tsDocs = append(b.tsDocs, w.docID)
 		}
 	}
 
-	type fetchJob struct {
-		cols *ColsReader
-		span *colPrefetchSpan
-	}
-	var jobs []fetchJob
-	for _, b := range batchList {
-		b.bodySpans = buildCoalescedSpans(b.cols.Footer.BodyBlocks, b.bodyBlks, 32<<10)
-		for i := range b.bodySpans {
-			jobs = append(jobs, fetchJob{cols: b.cols, span: &b.bodySpans[i]})
+	prefetchBatch := func(b *splitBatch) error {
+		if len(b.bodyDocs) > 0 && len(b.tsDocs) == 0 && len(b.sevTxtDocs) == 0 {
+			return b.sess.cs.PrefetchDocIDs([]string{colNameBody}, b.bodyDocs)
 		}
-		b.sevTxtSpans = buildCoalescedSpans(b.cols.Footer.SevTextBlocks, b.sevTxtBlks, 64<<10)
-		for i := range b.sevTxtSpans {
-			jobs = append(jobs, fetchJob{cols: b.cols, span: &b.sevTxtSpans[i]})
+		allDocs := make([]uint32, 0, len(b.bodyDocs)+len(b.tsDocs)+len(b.sevTxtDocs))
+		colsNeeded := make([]string, 0, 3)
+		if len(b.bodyDocs) > 0 {
+			colsNeeded = append(colsNeeded, colNameBody)
+			allDocs = append(allDocs, b.bodyDocs...)
 		}
-		if len(b.tsBlks) > 0 {
-			b.tsSpans = buildCoalescedSpans(b.cols.Footer.TsBlocks, b.tsBlks, 160<<10)
-			for i := range b.tsSpans {
-				jobs = append(jobs, fetchJob{cols: b.cols, span: &b.tsSpans[i]})
+		if len(b.sevTxtDocs) > 0 {
+			colsNeeded = append(colsNeeded, colNameSeverityText)
+			if len(b.bodyDocs) == 0 {
+				allDocs = append(allDocs, b.sevTxtDocs...)
 			}
 		}
+		if len(b.tsDocs) > 0 {
+			colsNeeded = append(colsNeeded, colNameTimestamp)
+			if len(b.bodyDocs) == 0 && len(b.sevTxtDocs) == 0 {
+				allDocs = append(allDocs, b.tsDocs...)
+			} else if len(b.tsDocs) != len(allDocs) {
+				allDocs = append(allDocs, b.tsDocs...)
+			}
+		}
+		if len(colsNeeded) == 0 || len(allDocs) == 0 {
+			return nil
+		}
+		return b.sess.cs.PrefetchDocIDs(colsNeeded, allDocs)
 	}
 
-	if len(jobs) == 1 {
-		j := jobs[0]
-		if _, err := j.cols.ra.ReadAt(j.span.data, j.span.baseOff); err != nil {
+	if len(batchList) == 1 {
+		if err := prefetchBatch(batchList[0]); err != nil {
 			return nil, err
 		}
-	} else if len(jobs) > 1 {
+	} else if len(batchList) > 1 {
 		maxPar := s.concurrency
 		if maxPar < 32 {
 			maxPar = 32
 		}
 		sem := make(chan struct{}, maxPar)
 		var wg sync.WaitGroup
-		errs := make([]error, len(jobs))
-		for i := range jobs {
+		errs := make([]error, len(batchList))
+		for i, b := range batchList {
 			wg.Add(1)
 			sem <- struct{}{}
-			go func(idx int) {
+			go func(idx int, sb *splitBatch) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				j := jobs[idx]
-				if _, err := j.cols.ra.ReadAt(j.span.data, j.span.baseOff); err != nil {
-					errs[idx] = err
-				}
-			}(i)
+				errs[idx] = prefetchBatch(sb)
+			}(i, b)
 		}
 		wg.Wait()
 		for _, err := range errs {
 			if err != nil {
 				return nil, err
 			}
-		}
-	}
-
-	for _, b := range batchList {
-		if len(b.bodySpans) > 0 {
-			b.sess.bodyPrefetch = &colPrefetchBuf{spans: b.bodySpans}
-		}
-		if len(b.sevTxtSpans) > 0 {
-			b.sess.sevTxtPrefetch = &colPrefetchBuf{spans: b.sevTxtSpans}
-		}
-		if len(b.tsSpans) > 0 {
-			b.sess.tsPrefetch = &colPrefetchBuf{spans: b.tsSpans}
 		}
 	}
 
@@ -1030,7 +967,7 @@ func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, 
 		rows = append(rows, RecentRow{
 			Timestamp:    formatUTCTimeNano(ts),
 			ServiceName:  b.cols.ServiceName(w.docID),
-			SeverityText: b.cols.Footer.SeverityTextDict[sevID],
+			SeverityText: b.cols.sevTextDict[sevID],
 			Body:         body,
 		})
 	}
@@ -1039,7 +976,7 @@ func (s *Server) materializeRecentRows(winners []recentCandidate) ([]RecentRow, 
 
 // buildRecentSlices builds per-service sorted slices for ts_desc top-K queries,
 // tightening every slice to only the TsBlocks overlapping [minTs, maxTs] and
-// tightening MaxScore using footer TsBlocks[firstOverlapping].MaxTs (0 S3 GETs).
+// tightening MaxScore using footer TsBlocks[firstOverlapping].MaxInt64 (0 ReadAt calls).
 func buildRecentSlices(cols *ColsReader, service string, hasMinTs bool, minTs int64, hasMaxTs bool, maxTs int64) []collections.TextV3SortedSlice {
 	var candidates []ServiceRange
 	if service != "" {
@@ -1049,7 +986,7 @@ func buildRecentSlices(cols *ColsReader, service string, hasMinTs bool, minTs in
 		}
 		candidates = []ServiceRange{sr}
 	} else {
-		candidates = cols.Footer.Services
+		candidates = cols.services
 	}
 	slices := make([]collections.TextV3SortedSlice, 0, len(candidates))
 	for _, sr := range candidates {
@@ -1134,24 +1071,24 @@ func (s *Server) execRecent(
 			}
 
 			needSev := q.MinSeverity > 0 && !sevExactSatisfied
-			prefetchFns := []func() error{
-				func() error { return sess.PrefetchTimestampForSlices(slices) },
-			}
-			if needSev {
-				prefetchFns = append(prefetchFns, func() error {
+			wait := startAsyncPrefetch(func() error {
+				if err := sess.PrefetchTimestampForSlices(slices); err != nil {
+					return err
+				}
+				if needSev {
 					return sess.PrefetchSeverityNumberForSlices(slices)
-				})
-			}
-			wait := startAsyncPrefetch(prefetchFns...)
+				}
+				return nil
+			})
 			defer wait()
 
 			minSev := uint8(q.MinSeverity)
-			fastBlkRows := sp.cols.Footer.FastBlockRows
+			blkRows := sp.cols.blockRows
 			var filter collections.TextV3DocFilter
 			if hasMinTs || hasMaxTs || needSev {
 				filter = func(docID uint32) bool {
-					if (hasMinTs || hasMaxTs) && fastBlkRows > 0 && len(sp.cols.Footer.TsBlocks) > 0 {
-						m := sp.cols.tsBlockMatch(int(docID/fastBlkRows), hasMinTs, minTs, hasMaxTs, maxTs)
+					if (hasMinTs || hasMaxTs) && blkRows > 0 && len(sp.cols.tsBlocks) > 0 {
+						m := sp.cols.tsBlockMatch(int(docID/blkRows), hasMinTs, minTs, hasMaxTs, maxTs)
 						if m < 0 {
 							return false
 						}
@@ -1355,7 +1292,7 @@ func (s *Server) execRecent(
 		}
 		var wait func() error
 		if opts.Filter != nil && q.MinSeverity > 0 {
-			maxDoc := sp.cols.Footer.RowCount
+			maxDoc := sp.cols.rowCount
 			if opts.HasMaxDoc && opts.MaxDoc < maxDoc {
 				maxDoc = opts.MaxDoc
 			}

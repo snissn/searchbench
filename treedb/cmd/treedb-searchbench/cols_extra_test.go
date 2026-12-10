@@ -4,12 +4,154 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 )
 
+type OTelRow struct {
+	Timestamp          int64             `parquet:"Timestamp"`
+	TimestampTime      int64             `parquet:"TimestampTime"`
+	TraceId            string            `parquet:"TraceId"`
+	SpanId             string            `parquet:"SpanId"`
+	TraceFlags         uint8             `parquet:"TraceFlags"`
+	SeverityText       string            `parquet:"SeverityText"`
+	SeverityNumber     uint8             `parquet:"SeverityNumber"`
+	ServiceName        string            `parquet:"ServiceName"`
+	Body               string            `parquet:"Body"`
+	ResourceSchemaUrl  string            `parquet:"ResourceSchemaUrl"`
+	ResourceAttributes map[string]string `parquet:"ResourceAttributes"`
+	ScopeSchemaUrl     string            `parquet:"ScopeSchemaUrl"`
+	ScopeName          string            `parquet:"ScopeName"`
+	ScopeVersion       string            `parquet:"ScopeVersion"`
+	ScopeAttributes    map[string]string `parquet:"ScopeAttributes"`
+	LogAttributes      map[string]string `parquet:"LogAttributes"`
+}
+
+func sortOTelRowsClustered(rows []OTelRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ServiceName != rows[j].ServiceName {
+			return rows[i].ServiceName < rows[j].ServiceName
+		}
+		mi, mj := tsToMinute(rows[i].Timestamp), tsToMinute(rows[j].Timestamp)
+		if mi != mj {
+			return mi > mj
+		}
+		if rows[i].SeverityText != rows[j].SeverityText {
+			return rows[i].SeverityText < rows[j].SeverityText
+		}
+		if rows[i].ScopeName != rows[j].ScopeName {
+			return rows[i].ScopeName < rows[j].ScopeName
+		}
+		return rows[i].Timestamp > rows[j].Timestamp
+	})
+}
+
+func writeColsAndExtra(rows []OTelRow) (colsBytes, extraBytes []byte, services []string, minTs, maxTs int64, err error) {
+	n := len(rows)
+	cw, err := collections.NewColumnSplitWriter(collections.ColumnSplitWriterOptions{
+		Schema:    otelHotSchema(false),
+		BlockRows: colsBlockRows,
+	})
+	if err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+	ew, err := collections.NewColumnSplitWriter(collections.ColumnSplitWriterOptions{
+		Schema:       otelColdSchema(),
+		BlockRows:    colsBlockRows,
+		CodecProfile: collections.AutoCodecDensity,
+	})
+	if err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+
+	tsVals := make([]int64, n)
+	sevTexts := make([]string, n)
+	sevNums := make([]uint8, n)
+	svcNames := make([]string, n)
+	scopeNames := make([]string, n)
+	bodies := make([]string, n)
+	tsTimes := make([]int64, n)
+	traceIDs := make([]string, n)
+	spanIDs := make([]string, n)
+	traceFlags := make([]uint8, n)
+	resSchemas := make([]string, n)
+	resAttrs := make([]map[string]string, n)
+	scopeSchemas := make([]string, n)
+	scopeVersions := make([]string, n)
+	scopeAttrs := make([]map[string]string, n)
+	logAttrs := make([]map[string]string, n)
+	svcSeen := make(map[string]struct{}, 16)
+
+	for i := range rows {
+		r := &rows[i]
+		tsVals[i] = r.Timestamp
+		sevTexts[i] = r.SeverityText
+		sevNums[i] = r.SeverityNumber
+		svcNames[i] = r.ServiceName
+		scopeNames[i] = r.ScopeName
+		bodies[i] = r.Body
+		tsTimes[i] = r.TimestampTime
+		traceIDs[i] = r.TraceId
+		spanIDs[i] = r.SpanId
+		traceFlags[i] = r.TraceFlags
+		resSchemas[i] = r.ResourceSchemaUrl
+		resAttrs[i] = r.ResourceAttributes
+		scopeSchemas[i] = r.ScopeSchemaUrl
+		scopeVersions[i] = r.ScopeVersion
+		scopeAttrs[i] = r.ScopeAttributes
+		logAttrs[i] = r.LogAttributes
+		if i == 0 || r.Timestamp < minTs {
+			minTs = r.Timestamp
+		}
+		if i == 0 || r.Timestamp > maxTs {
+			maxTs = r.Timestamp
+		}
+		if r.ServiceName != "" {
+			if _, ok := svcSeen[r.ServiceName]; !ok {
+				svcSeen[r.ServiceName] = struct{}{}
+				services = append(services, r.ServiceName)
+			}
+		}
+	}
+	sort.Strings(services)
+
+	for _, fn := range []func() error{
+		func() error { return cw.AppendInt64(0, tsVals) },
+		func() error { return cw.AppendDictString(1, sevTexts) },
+		func() error { return cw.AppendUint8(2, sevNums) },
+		func() error { return cw.AppendDictString(3, svcNames) },
+		func() error { return cw.AppendDictString(4, scopeNames) },
+		func() error { return cw.AppendString(5, bodies) },
+		func() error { return ew.AppendInt64(0, tsTimes) },
+		func() error { return ew.AppendString(1, traceIDs) },
+		func() error { return ew.AppendString(2, spanIDs) },
+		func() error { return ew.AppendUint8(3, traceFlags) },
+		func() error { return ew.AppendDictString(4, resSchemas) },
+		func() error { return ew.AppendStringMap(5, resAttrs) },
+		func() error { return ew.AppendDictString(6, scopeSchemas) },
+		func() error { return ew.AppendDictString(7, scopeVersions) },
+		func() error { return ew.AppendStringMap(8, scopeAttrs) },
+		func() error { return ew.AppendStringMap(9, logAttrs) },
+	} {
+		if err := fn(); err != nil {
+			return nil, nil, nil, 0, 0, err
+		}
+	}
+
+	var cbuf, ebuf bytes.Buffer
+	if _, err := cw.Finish(&cbuf); err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+	if _, err := ew.Finish(&ebuf); err != nil {
+		return nil, nil, nil, 0, 0, err
+	}
+	return cbuf.Bytes(), ebuf.Bytes(), services, minTs, maxTs, nil
+}
+
 func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
-	sb := newSplitBuffer(64)
 	input := []OTelRow{
 		{
 			Timestamp:          1758585600_000000000,
@@ -67,12 +209,7 @@ func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
 		},
 	}
 
-	var keyBuf []string
-	for i := range input {
-		keyBuf = sb.addRow(&input[i], keyBuf)
-	}
-
-	colsBytes, extraBytes, _, _, _, err := writeColsAndExtra(sb)
+	colsBytes, extraBytes, _, _, _, err := writeColsAndExtra(input)
 	if err != nil {
 		t.Fatalf("writeColsAndExtra: %v", err)
 	}
@@ -81,11 +218,12 @@ func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenColsReader: %v", err)
 	}
-	if cr.Footer.DictBlockRows != dictBlockRows {
-		t.Fatalf("DictBlockRows=%d want %d", cr.Footer.DictBlockRows, dictBlockRows)
+	if cr.cs.BlockRows() != colsBlockRows {
+		t.Fatalf("BlockRows=%d want %d", cr.cs.BlockRows(), colsBlockRows)
 	}
-	if cr.Footer.ScopeWidth != 1 {
-		t.Fatalf("ScopeWidth=%d want 1", cr.Footer.ScopeWidth)
+	scopeMeta, ok := cr.cs.ColumnMetaByName(colNameScopeName)
+	if !ok || scopeMeta.DictIDWidth != 1 {
+		t.Fatalf("ScopeWidth=%d ok=%v want 1", scopeMeta.DictIDWidth, ok)
 	}
 
 	er, err := OpenExtraReader(bytes.NewReader(extraBytes), int64(len(extraBytes)))
@@ -93,13 +231,14 @@ func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
 		t.Fatalf("OpenExtraReader: %v", err)
 	}
 
-	// Verify cols with both flat prefetch and lazy fallback, concurrently for -race.
+	// Verify cols with both prefetch and lazy fallback, concurrently for -race.
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)
 		go func(usePrefetch bool) {
 			defer wg.Done()
 			sess := cr.NewQuerySession()
+			defer sess.Close()
 			if usePrefetch {
 				if err := sess.PrefetchSeverityText(0, uint32(len(input)), true); err != nil {
 					t.Errorf("PrefetchSeverityText: %v", err)
@@ -117,12 +256,12 @@ func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
 					t.Errorf("row %d ts=%d ok=%v want %d", i, ts, ok, want.Timestamp)
 				}
 				sevID, ok := sess.SeverityTextID(docID)
-				if !ok || cr.Footer.SeverityTextDict[sevID] != want.SeverityText {
-					t.Errorf("row %d sev=%q want %q", i, cr.Footer.SeverityTextDict[sevID], want.SeverityText)
+				if !ok || cr.sevTextDict[sevID] != want.SeverityText {
+					t.Errorf("row %d sev=%q want %q", i, cr.sevTextDict[sevID], want.SeverityText)
 				}
 				scID, ok := sess.ScopeNameID(docID)
-				if !ok || cr.Footer.ScopeNameDict[scID] != want.ScopeName {
-					t.Errorf("row %d scope=%q want %q", i, cr.Footer.ScopeNameDict[scID], want.ScopeName)
+				if !ok || cr.scopeNameDict[scID] != want.ScopeName {
+					t.Errorf("row %d scope=%q want %q", i, cr.scopeNameDict[scID], want.ScopeName)
 				}
 				sevNum, ok := sess.SeverityNumber(docID)
 				if !ok || sevNum != want.SeverityNumber {
@@ -189,10 +328,9 @@ func TestColsAndExtraLosslessRoundTrip(t *testing.T) {
 }
 
 func TestWideDictWidth16RoundTrip(t *testing.T) {
-	sb := newSplitBuffer(300)
-	var keyBuf []string
+	rows := make([]OTelRow, 300)
 	for i := 0; i < 300; i++ {
-		r := OTelRow{
+		rows[i] = OTelRow{
 			Timestamp:    int64(1758585600_000000000 + i),
 			ServiceName:  "svc",
 			SeverityText: fmt.Sprintf("sev-%03d", i),
@@ -203,9 +341,8 @@ func TestWideDictWidth16RoundTrip(t *testing.T) {
 				"k": fmt.Sprintf("unique-val-%d", i),
 			},
 		}
-		keyBuf = sb.addRow(&r, keyBuf)
 	}
-	colsBytes, extraBytes, _, _, _, err := writeColsAndExtra(sb)
+	colsBytes, extraBytes, _, _, _, err := writeColsAndExtra(rows)
 	if err != nil {
 		t.Fatalf("writeColsAndExtra: %v", err)
 	}
@@ -213,10 +350,13 @@ func TestWideDictWidth16RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenColsReader: %v", err)
 	}
-	if cr.Footer.SevTextWidth != 2 || cr.Footer.ScopeWidth != 2 {
-		t.Fatalf("expected width=2 for 300 unique values, got sev=%d scope=%d", cr.Footer.SevTextWidth, cr.Footer.ScopeWidth)
+	sevMeta, _ := cr.cs.ColumnMetaByName(colNameSeverityText)
+	scopeMeta, _ := cr.cs.ColumnMetaByName(colNameScopeName)
+	if sevMeta.DictIDWidth != 2 || scopeMeta.DictIDWidth != 2 {
+		t.Fatalf("expected width=2 for 300 unique values, got sev=%d scope=%d", sevMeta.DictIDWidth, scopeMeta.DictIDWidth)
 	}
 	sess := cr.NewQuerySession()
+	defer sess.Close()
 	if err := sess.PrefetchSeverityText(0, 300, true); err != nil {
 		t.Fatalf("PrefetchSeverityText: %v", err)
 	}
@@ -227,16 +367,17 @@ func TestWideDictWidth16RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenExtraReader: %v", err)
 	}
+	exSess := er.cs.NewSession()
 	for i := 0; i < 300; i++ {
 		sevID, ok := sess.SeverityTextID(uint32(i))
-		if !ok || cr.Footer.SeverityTextDict[sevID] != fmt.Sprintf("sev-%03d", i) {
+		if !ok || cr.sevTextDict[sevID] != fmt.Sprintf("sev-%03d", i) {
 			t.Fatalf("row %d sev mismatch", i)
 		}
 		scID, ok := sess.ScopeNameID(uint32(i))
-		if !ok || cr.Footer.ScopeNameDict[scID] != fmt.Sprintf("scope-%03d", i) {
+		if !ok || cr.scopeNameDict[scID] != fmt.Sprintf("scope-%03d", i) {
 			t.Fatalf("row %d scope mismatch", i)
 		}
-		ex, err := er.ReadRow(uint32(i))
+		ex, err := er.ReadRowWithSession(exSess, uint32(i))
 		if err != nil {
 			t.Fatalf("ReadRow(%d): %v", i, err)
 		}
@@ -250,42 +391,36 @@ func TestWideDictWidth16RoundTrip(t *testing.T) {
 }
 
 func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
-	// Build a multi-service, multi-minute split spanning > 2 fast blocks (150k rows
-	// would be slow, so we test MinuteRuns + MinLZ + pool directly with realistic
-	// multi-minute data and test TsBlocks tightening with synthetic blocks).
-	sb := newSplitBuffer(1000)
 	baseTs := int64(1758585600_000000000) // exact minute boundary
-	var keyBuf []string
-	// Service A: minutes 0, 1, 2 (sorted DESC as load.go does)
+	rows := make([]OTelRow, 0, 460)
+	// Service A: minutes 2, 1, 0 (sorted DESC)
 	for m := int64(2); m >= 0; m-- {
 		for j := 0; j < 100; j++ {
-			r := OTelRow{
+			rows = append(rows, OTelRow{
 				Timestamp:      baseTs + m*60_000_000_000 + int64(99-j)*1_000_000,
 				ServiceName:    "svc-a",
 				SeverityText:   fmt.Sprintf("sev-%d", j%5),
 				SeverityNumber: uint8(1 + (j % 20)),
 				ScopeName:      fmt.Sprintf("scope-%d", j%7),
 				Body:           fmt.Sprintf("msg %d %d", m, j),
-			}
-			keyBuf = sb.addRow(&r, keyBuf)
+			})
 		}
 	}
 	// Service B: minutes 3, 1 (sorted DESC)
 	for _, m := range []int64{3, 1} {
 		for j := 0; j < 80; j++ {
-			r := OTelRow{
+			rows = append(rows, OTelRow{
 				Timestamp:      baseTs + m*60_000_000_000 + int64(79-j)*1_000_000,
 				ServiceName:    "svc-b",
 				SeverityText:   fmt.Sprintf("sev-%d", j%5),
 				SeverityNumber: uint8(1 + (j % 20)),
 				ScopeName:      fmt.Sprintf("scope-%d", j%7),
 				Body:           fmt.Sprintf("msg-b %d %d", m, j),
-			}
-			keyBuf = sb.addRow(&r, keyBuf)
+			})
 		}
 	}
 
-	colsBytes, _, _, _, _, err := writeColsAndExtra(sb)
+	colsBytes, _, _, _, _, err := writeColsAndExtra(rows)
 	if err != nil {
 		t.Fatalf("writeColsAndExtra: %v", err)
 	}
@@ -294,31 +429,18 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 		t.Fatalf("OpenColsReader: %v", err)
 	}
 
-	// Verify MinLZ codec flags and ZSTD for Body.
-	if cr.Footer.TsCodec != codecMinLZ || cr.Footer.SevTextCodec != codecMinLZ ||
-		cr.Footer.SevNumCodec != codecMinLZ || cr.Footer.ScopeCodec != codecMinLZ {
-		t.Fatalf("expected MinLZ for fast columns, got ts=%d sevTxt=%d sevNum=%d scope=%d",
-			cr.Footer.TsCodec, cr.Footer.SevTextCodec, cr.Footer.SevNumCodec, cr.Footer.ScopeCodec)
-	}
-	if cr.Footer.BodyCodec != codecZSTD {
-		t.Fatalf("expected ZSTD for Body, got %d", cr.Footer.BodyCodec)
-	}
-
-	// Verify MinuteRuns RLE (5 runs: svc-a min 2,1,0 + svc-b min 3,1) and no MinuteBlocks.
-	if len(cr.Footer.MinuteBlocks) != 0 {
-		t.Fatalf("expected no MinuteBlocks for new splits, got %d", len(cr.Footer.MinuteBlocks))
-	}
-	if len(cr.Footer.MinuteRuns) != 5 {
-		t.Fatalf("MinuteRuns len=%d want 5: %+v", len(cr.Footer.MinuteRuns), cr.Footer.MinuteRuns)
+	// Verify MinuteRuns RLE (5 runs: svc-a min 2,1,0 + svc-b min 3,1).
+	if len(cr.minuteDocRuns) != 5 {
+		t.Fatalf("minuteDocRuns len=%d want 5: %+v", len(cr.minuteDocRuns), cr.minuteDocRuns)
 	}
 
 	// Verify monotonic forward + non-monotonic backward MinuteBucket lookups.
 	sess := cr.NewQuerySession()
 	defer sess.Close()
-	if err := sess.PrefetchMinute(0, cr.Footer.RowCount, true); err != nil {
+	if err := sess.PrefetchMinute(0, cr.rowCount, true); err != nil {
 		t.Fatalf("PrefetchMinute: %v", err)
 	}
-	for i := uint32(0); i < cr.Footer.RowCount; i++ {
+	for i := uint32(0); i < cr.rowCount; i++ {
 		gotMin, ok := sess.MinuteBucket(i)
 		if !ok {
 			t.Fatalf("MinuteBucket(%d) failed: %v", i, sess.Err())
@@ -332,8 +454,7 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 			t.Fatalf("doc %d MinuteBucket=%d want %d", i, gotMin, wantMin)
 		}
 	}
-	// Backward seek test
-	for i := int(cr.Footer.RowCount) - 1; i >= 0; i -= 17 {
+	for i := int(cr.rowCount) - 1; i >= 0; i -= 17 {
 		docID := uint32(i)
 		gotMin, ok := sess.MinuteBucket(docID)
 		ts, _ := sess.Timestamp(docID)
@@ -342,7 +463,7 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 		}
 	}
 
-	// Verify sync.Pool lifecycle under concurrent sessions (-race).
+	// Verify concurrent ColumnSplitSession lifecycle under -race.
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
@@ -350,17 +471,17 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 			defer wg.Done()
 			for iter := 0; iter < 10; iter++ {
 				s := cr.NewQuerySession()
-				if err := s.PrefetchSeverityText(0, cr.Footer.RowCount, true); err != nil {
+				if err := s.PrefetchSeverityText(0, cr.rowCount, true); err != nil {
 					t.Errorf("PrefetchSeverityText: %v", err)
 					s.Close()
 					return
 				}
-				if err := s.PrefetchScopeName(0, cr.Footer.RowCount, true); err != nil {
+				if err := s.PrefetchScopeName(0, cr.rowCount, true); err != nil {
 					t.Errorf("PrefetchScopeName: %v", err)
 					s.Close()
 					return
 				}
-				for doc := uint32(0); doc < cr.Footer.RowCount; doc++ {
+				for doc := uint32(0); doc < cr.rowCount; doc++ {
 					if _, ok := s.SeverityTextID(doc); !ok {
 						t.Errorf("SeverityTextID(%d) failed", doc)
 						s.Close()
@@ -373,10 +494,6 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 					}
 				}
 				s.Close()
-				if s.sevTxtFlatU8 != nil || s.scopeFlatU8 != nil {
-					t.Errorf("Close did not clear flat slices")
-					return
-				}
 			}
 		}()
 	}
@@ -384,13 +501,6 @@ func TestPerf5MinLZMinuteRunsAndPool(t *testing.T) {
 }
 
 func TestTsBlocksTighteningAndHeadBlocksPrefetch(t *testing.T) {
-	// Synthetic ColsReader with 1 service spanning 5 TsBlocks of 1000 rows each
-	// sorted by Timestamp DESC:
-	//   blk 0 [0..1000):    ts [5000..4001]
-	//   blk 1 [1000..2000): ts [4000..3001]
-	//   blk 2 [2000..3000): ts [3000..2001]
-	//   blk 3 [3000..4000): ts [2000..1001]
-	//   blk 4 [4000..5000): ts [1000..1]
 	sr := ServiceRange{
 		Name:   "frontend",
 		MinDoc: 0,
@@ -399,24 +509,21 @@ func TestTsBlocksTighteningAndHeadBlocksPrefetch(t *testing.T) {
 		MaxTs:  5000,
 	}
 	cr := &ColsReader{
-		Footer: ColsFooter{
-			RowCount:      5000,
-			MinTimestamp:  1,
-			MaxTimestamp:  5000,
-			FastBlockRows: 1000,
-			Services:      []ServiceRange{sr},
-			TsBlocks: []BlockRef{
-				{Offset: 0, Length: 100, MinTs: 4001, MaxTs: 5000},
-				{Offset: 100, Length: 100, MinTs: 3001, MaxTs: 4000},
-				{Offset: 200, Length: 100, MinTs: 2001, MaxTs: 3000},
-				{Offset: 300, Length: 100, MinTs: 1001, MaxTs: 2000},
-				{Offset: 400, Length: 100, MinTs: 1, MaxTs: 1000},
-			},
+		rowCount:     5000,
+		blockRows:    1000,
+		minTimestamp: 1,
+		maxTimestamp: 5000,
+		services:     []ServiceRange{sr},
+		serviceMap:   map[string]ServiceRange{"frontend": sr},
+		tsBlocks: []collections.ColumnSplitBlockMeta{
+			{Offset: 0, Length: 100, MinInt64: 4001, MaxInt64: 5000},
+			{Offset: 100, Length: 100, MinInt64: 3001, MaxInt64: 4000},
+			{Offset: 200, Length: 100, MinInt64: 2001, MaxInt64: 3000},
+			{Offset: 300, Length: 100, MinInt64: 1001, MaxInt64: 2000},
+			{Offset: 400, Length: 100, MinInt64: 1, MaxInt64: 1000},
 		},
-		serviceMap: map[string]ServiceRange{"frontend": sr},
 	}
 
-	// Query window [1500, 3500] overlaps only blks 1, 2, 3 -> [1000, 4000), MaxScore = min(3500, 4000) = 3500.
 	slices := buildRecentSlices(cr, "", true, 1500, true, 3500)
 	if len(slices) != 1 {
 		t.Fatalf("slices len=%d want 1", len(slices))
@@ -428,15 +535,11 @@ func TestTsBlocksTighteningAndHeadBlocksPrefetch(t *testing.T) {
 		t.Fatalf("MaxScore=%d want 3500", slices[0].MaxScore)
 	}
 
-	// Query window [1500, 2900] without maxTs above blk 2: overlaps blks 2, 3 -> [2000, 4000), MaxScore = 2900.
-	// Query window with only maxTs=2500: overlaps blks 2, 3, 4 -> [2000, 5000), MaxScore = 2500.
 	slices2 := buildRecentSlices(cr, "frontend", false, 0, true, 2500)
 	if len(slices2) != 1 || slices2[0].MinDoc != 2000 || slices2[0].MaxDoc != 5000 || slices2[0].MaxScore != 2500 {
 		t.Fatalf("slices2=%+v want [2000,5000) MaxScore=2500", slices2)
 	}
 
-	// tsBlockMatch classification for [1500, 3500]:
-	// blk 0 -> -1, blk 1 -> 0 (straddles 3500), blk 2 -> +1 (fully inside), blk 3 -> 0 (straddles 1500), blk 4 -> -1.
 	wantMatch := []int{-1, 0, 1, 0, -1}
 	for b, want := range wantMatch {
 		if got := cr.tsBlockMatch(b, true, 1500, true, 3500); got != want {
@@ -444,13 +547,11 @@ func TestTsBlocksTighteningAndHeadBlocksPrefetch(t *testing.T) {
 		}
 	}
 
-	// collectSlicePrefetchBlocks: span of blks [1..3] is 300 bytes <= 2 MiB -> all 3 blocks [1, 2, 3].
-	bulk := collectSlicePrefetchBlocks(5000, 1000, cr.Footer.TsBlocks, slices, maxSliceBulkPrefetchBytes)
+	bulk := collectSlicePrefetchBlocks(5000, 1000, cr.tsBlocks, slices, maxSliceBulkPrefetchBytes)
 	if !reflect.DeepEqual(bulk, []int{1, 2, 3}) {
 		t.Fatalf("hybrid bulk blocks = %v want [1 2 3]", bulk)
 	}
-	// When span > threshold (e.g. threshold=200 bytes < 300 bytes), cap to first 2 head blocks [1, 2].
-	head := collectSlicePrefetchBlocks(5000, 1000, cr.Footer.TsBlocks, slices, 200)
+	head := collectSlicePrefetchBlocks(5000, 1000, cr.tsBlocks, slices, 200)
 	if !reflect.DeepEqual(head, []int{1, 2}) {
 		t.Fatalf("hybrid capped head blocks = %v want [1 2]", head)
 	}
