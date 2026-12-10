@@ -1,0 +1,193 @@
+=== 1. SEMANTIC PARITY CHECK (57/57) ===
+Perf8 HTTP 200 tries: 513/513
+Perf8 R1 vs Perf7 R1 exact semantic matches: 57/57
+Perf8 R1==R2==R3 exact semantic determinism: 57/57
+
+=== 2. OFFICIAL 5-WAY SCORECARD (57 SHARED QUERIES) ===
+Engine           Cold GM(ms)  Hot GM(ms)  Hippo Cold  Hippo Hot(5w)  Hippo Hot(S3)  #1 Cold #1 Hot(S3)
+TreeDB Perf8           109.1        85.5       1.01x          1.22x          1.06x    54/57      49/57
+Datadog BYOC           515.2       338.2       3.89x          3.77x          3.29x     3/57       7/57
+ClickHouse            1343.4       894.1      10.00x          9.72x          8.49x     0/57       0/57
+OpenSearch            6089.5       265.3      44.97x          3.15x       local-fc     0/57   local-fc
+DuckDB                7768.7      6683.3      57.39x         71.81x         62.71x     0/57       1/57
+
+Perf7 -> Perf8 Cold GM: 173.2 ms -> 109.1 ms (-37.0%, 1.59x faster)
+Perf7 -> Perf8 Hot  GM: 129.0 ms -> 85.5 ms (-33.7%, 1.51x faster)
+Perf7 -> Perf8 Hippo Cold: 1.04x -> 1.01x (Datadog BYOC: 2.61x -> 3.89x)
+Perf7 -> Perf8 #1 Cold Wins: 49/57 -> 54/57
+
+=== 3. PER-CATEGORY GEOMEAN (COLD / HOT ms) ===
+
+Category: count (28 queries)
+  TreeDB Perf8     cold=   101.0 ms  hot=    77.5 ms  hippo_cold=1.02x
+  TreeDB Perf7     cold=   182.8 ms  hot=   140.8 ms  hippo_cold=-
+  Datadog BYOC     cold=   411.7 ms  hot=   243.3 ms  hippo_cold=2.97x
+  ClickHouse       cold=  1541.8 ms  hot=  1074.8 ms  hippo_cold=10.93x
+  OpenSearch       cold=  4955.8 ms  hot=   246.4 ms  hippo_cold=34.88x
+  DuckDB           cold= 12683.5 ms  hot= 11913.6 ms  hippo_cold=89.10x
+
+Category: group_by (13 queries)
+  TreeDB Perf8     cold=   106.8 ms  hot=   107.4 ms  hippo_cold=1.00x
+  TreeDB Perf7     cold=   199.3 ms  hot=   185.0 ms  hippo_cold=-
+  Datadog BYOC     cold=   546.3 ms  hot=   371.2 ms  hippo_cold=4.72x
+  ClickHouse       cold=  1160.4 ms  hot=   819.4 ms  hippo_cold=9.90x
+  OpenSearch       cold=  7347.5 ms  hot=  1195.5 ms  hippo_cold=62.17x
+  DuckDB           cold= 12245.0 ms  hot= 11757.1 ms  hippo_cold=103.55x
+
+Category: recent (16 queries)
+  TreeDB Perf8     cold=   127.0 ms  hot=    84.4 ms  hippo_cold=1.00x
+  TreeDB Perf7     cold=   140.6 ms  hot=    82.6 ms  hippo_cold=-
+  Datadog BYOC     cold=   727.2 ms  hot=   557.9 ms  hippo_cold=5.31x
+  ClickHouse       cold=  1188.9 ms  hot=   695.3 ms  hippo_cold=8.62x
+  OpenSearch       cold=  7496.8 ms  hot=    88.8 ms  hippo_cold=53.92x
+  DuckDB           cold=  2276.3 ms  hot=  1535.8 ms  hippo_cold=16.46x
+
+=== 4. S3 GETS & S3 BYTES (57 QUERIES, COLD) ===
+TreeDB Perf7: gets=11,070  bytes=9,880,337,457 (9.88 GB / 9.20 GiB)
+TreeDB Perf8: gets=14,521  bytes=3,246,552,249 (3.25 GB / 3.02 GiB)
+Delta Perf7->Perf8: gets +31.2%, bytes -67.1%
+
+Baseline S3 requests (from hippo-20261105/s3_requests.json, 57 shared queries cold):
+  Datadog BYOC     cold_gets=26,384  cold_bytes=37.96 GB (35.36 GiB)
+  ClickHouse       cold_gets=64,111  cold_bytes=51.27 GB (47.74 GiB)
+  OpenSearch       cold_gets=10,596  cold_bytes=88.89 GB (82.78 GiB)
+  DuckDB           cold_gets=401,572  cold_bytes=357.43 GB (332.89 GiB)
+
+=== 5. PER-ASSET S3 STORAGE BREAKDOWN ===
+Perf7 Total: 41,026,728,442 B (41.027 GB / 38.209 GiB), 193 objects
+Perf8 Total: 41,884,956,102 B (41.885 GB / 39.008 GiB), 193 objects (+2.09%)
+  cols.tca         Perf7=  8.888 GB ( 8.278 GiB) -> Perf8=  8.888 GB ( 8.278 GiB)  [+0.00%]
+  extra.tca        Perf7= 14.004 GB (13.043 GiB) -> Perf8= 14.004 GB (13.043 GiB)  [+0.00%]
+  splitset.json    Perf7=  0.000 GB ( 0.000 GiB) -> Perf8=  0.000 GB ( 0.000 GiB)  [+0.00%]
+  text_v3.tca      Perf7= 18.134 GB (16.889 GiB) -> Perf8= 18.992 GB (17.688 GiB)  [+4.73%]
+
+=== 6. LOAD METRICS (Perf7 vs Perf8) ===
+Perf7: wall=1:47:22 (6442.0s), CPU=12841.8s (3.567 core-h), peak_RSS=27.72 GiB, swaps=0
+Perf8: wall=1:45:40 (6340.0s), CPU=12623.8s (3.507 core-h), peak_RSS=27.69 GiB, swaps=0
+
+=== 7. AWS COST MODEL ($0.92/hr m8gd.4xl, $0.023/decimal-GB-mo S3, $0.0004/1k GETs) ===
+Engine         Ingest(core-h)  Storage/mo(GB)  1k Search(comp+GET)  Total(1mo+1kQ)
+TreeDB Perf8   $       0.202 $        0.963 $   0.148 ($0.047+$0.102) $        1.313
+TreeDB Perf7   $       0.205 $        0.944 $   0.167 ($0.090+$0.078) $        1.316
+Datadog BYOC   $       0.419 $        1.040 $   0.369 ($0.183+$0.185) $        1.827
+ClickHouse     $       0.149 $        1.435 $   0.959 ($0.509+$0.450) $        2.543
+OpenSearch     $       0.804 $        1.976 $   2.054 ($1.980+$0.074) $        4.834
+DuckDB         $       0.161 $        0.611 $   5.577 ($2.759+$2.818) $        6.348
+  Break-even TreeDB Perf8   vs DuckDB: fixed_diff=$+0.393, save/1kQ=$5.428 -> 72 queries/mo
+  Break-even TreeDB Perf7   vs DuckDB: fixed_diff=$+0.377, save/1kQ=$5.410 -> 70 queries/mo
+  Break-even Datadog BYOC   vs DuckDB: fixed_diff=$+0.687, save/1kQ=$5.208 -> 132 queries/mo
+  Break-even ClickHouse     vs DuckDB: fixed_diff=$+0.812, save/1kQ=$4.618 -> 176 queries/mo
+  Break-even OpenSearch     vs DuckDB: fixed_diff=$+2.008, save/1kQ=$3.523 -> 570 queries/mo
+
+=== 8. TOP PER-QUERY SPEEDUPS & REGRESSIONS (Perf7 -> Perf8 Cold) ===
+Top 12 speedups:
+  Q26:  2740.3ms ->   386.3ms ( 7.09x faster)  GETs: 1654 -> 2390  [task=count filter=like freq=hi (suffix wildcard %tion)]
+  Q27:  2579.9ms ->   410.3ms ( 6.29x faster)  GETs:  672 -> 2547  [task=count filter=like freq=mid (middle wildcard %nnec%)]
+  Q55:   173.7ms ->    57.6ms ( 3.02x faster)  GETs:   64 ->   64  [task=group_by filter=term freq=hi (key=SeverityText, ordered)]
+  Q12:  1197.8ms ->   400.4ms ( 2.99x faster)  GETs: 1088 -> 1127  [task=count filter=phrase freq=lo (phrase, 8 tokens)]
+  Q16:   281.0ms ->    97.2ms ( 2.89x faster)  GETs:   64 ->  128  [task=count filter=regexp freq=hi (charg.*)]
+  Q31:   179.8ms ->    66.8ms ( 2.69x faster)  GETs:   64 ->   64  [task=count filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)]
+  Q66:   167.2ms ->    63.5ms ( 2.63x faster)  GETs:   64 ->   64  [task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)]
+  Q21:   111.2ms ->    44.7ms ( 2.49x faster)  GETs:   64 ->   64  [task=count filter=prefix freq=hi (charg)]
+  Q25:   239.2ms ->   101.2ms ( 2.36x faster)  GETs:  128 ->  128  [task=count filter=like freq=mid (prefix wildcard conn%)]
+  Q20:   241.3ms ->   102.2ms ( 2.36x faster)  GETs:  128 ->  128  [task=count filter=prefix freq=mid (conn)]
+  Q07:   215.9ms ->    94.0ms ( 2.30x faster)  GETs:  256 ->  256  [task=count filter=or freq=hi (OR, 4 tokens)]
+  Q54:   177.5ms ->    79.8ms ( 2.22x faster)  GETs:  128 ->  128  [task=group_by filter=or freq=hi (key=SeverityText, ordered)]
+Top 8 slowest / regressions:
+  Q05:   204.0ms ->   292.9ms ( 1.44x)  GETs:  512 ->  512  [task=count filter=and freq=lo (AND, 8 tokens)]
+  Q74:   140.5ms ->   199.6ms ( 1.42x)  GETs:   25 ->   52  [task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)]
+  Q71:   166.6ms ->   210.9ms ( 1.27x)  GETs:   35 ->   66  [task=recent filter=phrase,window freq=mid (recent 'failed to place order')]
+  Q03:   254.4ms ->   307.5ms ( 1.21x)  GETs:  128 ->  128  [task=count filter=and freq=hi (AND, 2 tokens)]
+  Q70:   173.6ms ->   204.2ms ( 1.18x)  GETs:   29 ->   54  [task=recent filter=term,window freq=hi (recent error logs in a 6h window)]
+  Q73:    62.4ms ->    68.9ms ( 1.11x)  GETs:    8 ->   15  [task=recent filter=window (pure time-series tail: recent cart logs, no text search)]
+  Q09:   306.1ms ->   327.8ms ( 1.07x)  GETs:  256 ->  256  [task=count filter=or,minmatch freq=hi (>=2 of 4)]
+  Q75:   459.0ms ->   486.3ms ( 1.06x)  GETs:   54 ->   90  [task=recent filter=or,window freq=mid (recent connection/request/conversion logs)]
+
+=== 9. HIGHLIGHTED PERF7 -> PERF8 DELTAS (COLD & HOT MEDIAN, GETs, BYTES) ===
+QID     P7 Cold   P8 Cold    ColdD    P7 Hot    P8 Hot     HotD       GETs      Bytes(MB)  Meta
+Q11    1104.0ms   656.9ms   -40.5%   807.8ms   630.6ms   -21.9%   503->531   281.5->440.5  task=count filter=phrase freq=mid (phrase, 4 tokens)
+Q12    1197.8ms   400.4ms   -66.6%   438.6ms   187.3ms   -57.3% 1088->1127     48.7->80.5  task=count filter=phrase freq=lo (phrase, 8 tokens)
+Q14     770.3ms   640.4ms   -16.9%   732.7ms   551.2ms   -24.8%   567->595   313.8->472.9  task=count filter=phrase,or freq=hi (phrase OR term)
+Q15     857.7ms   498.8ms   -41.8%   806.8ms   516.1ms   -36.0%   807->856   254.4->377.6  task=count filter=phrase,and freq=mid (phrase AND term)
+Q16     281.0ms    97.2ms   -65.4%   111.5ms    45.9ms   -58.8%    64->128       0.3->0.8  task=count filter=regexp freq=hi (charg.*)
+Q17     261.5ms   140.1ms   -46.4%   254.0ms    82.6ms   -67.5%   128->192     36.8->37.2  task=count filter=regexp freq=hi (ord.*)
+Q19     367.7ms   186.5ms   -49.3%   286.0ms    52.1ms   -81.8%    64->284     201.1->4.7  task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)
+Q20     241.3ms   102.2ms   -57.7%   268.0ms    95.8ms   -64.3%   128->128     18.0->18.0  task=count filter=prefix freq=mid (conn)
+Q27    2579.9ms   410.3ms   -84.1%  2540.5ms   218.0ms   -91.4%  672->2547   3630.6->51.5  task=count filter=like freq=mid (middle wildcard %nnec%)
+Q28     208.9ms   110.2ms   -47.3%   161.9ms   252.0ms   +55.7%   128->128     43.3->43.3  task=count filter=and,negation freq=hi (error but NOT cache)
+Q56     262.8ms   149.3ms   -43.2%   264.4ms   279.2ms    +5.6%   128->128     51.3->51.3  task=group_by filter=and freq=hi (key=SeverityText, NO order by)
+Q75     459.0ms   486.3ms    +6.0%   434.4ms   465.8ms    +7.2%     54->90     13.1->24.5  task=recent filter=or,window freq=mid (recent connection/request/conversion logs)
+
+=== 10. PER-QUERY WIN/LOSS TABLE VS DATADOG BYOC (COLD & HOT, ALL 57 QUERIES) ===
+QID     P8 Cold   DD Cold   Ratio  ColdW     P8 Hot    DD Hot   Ratio   HotW  Meta
+Q01       0.6ms   423.6ms 652.45x    WIN      0.3ms   117.6ms 430.30x    WIN  task=count filter=term freq=hi
+Q02       0.6ms   313.3ms 505.32x    WIN      0.3ms   127.5ms 459.04x    WIN  task=count filter=term freq=lo
+Q03     307.5ms   473.7ms   1.54x    WIN    274.1ms   117.3ms   0.43x   LOSS  task=count filter=and freq=hi (AND, 2 tokens)
+Q04     285.4ms   476.3ms   1.67x    WIN    311.1ms   330.9ms   1.06x    WIN  task=count filter=and freq=hi (AND, 4 tokens)
+Q05     292.9ms   369.0ms   1.26x    WIN    259.3ms   164.1ms   0.63x   LOSS  task=count filter=and freq=lo (AND, 8 tokens)
+Q06      84.5ms   236.3ms   2.80x    WIN     69.5ms   138.5ms   1.99x    WIN  task=count filter=or freq=hi (OR, 2 tokens)
+Q07      94.0ms   369.3ms   3.93x    WIN     59.5ms   212.6ms   3.57x    WIN  task=count filter=or freq=hi (OR, 4 tokens)
+Q08     117.6ms   290.5ms   2.47x    WIN     83.4ms   156.9ms   1.88x    WIN  task=count filter=or freq=mid (OR, 8 tokens)
+Q09     327.8ms   541.8ms   1.65x    WIN    297.3ms   479.8ms   1.61x    WIN  task=count filter=or,minmatch freq=hi (>=2 of 4)
+Q10     351.0ms   540.4ms   1.54x    WIN    352.5ms   210.1ms   0.60x   LOSS  task=count filter=phrase freq=mid (phrase, 2 tokens)
+Q11 *   656.9ms   544.1ms   0.83x   LOSS    630.6ms   425.9ms   0.68x   LOSS  task=count filter=phrase freq=mid (phrase, 4 tokens)
+Q12 *   400.4ms   690.3ms   1.72x    WIN    187.3ms   362.9ms   1.94x    WIN  task=count filter=phrase freq=lo (phrase, 8 tokens)
+Q14 *   640.4ms   545.1ms   0.85x   LOSS    551.2ms   464.6ms   0.84x   LOSS  task=count filter=phrase,or freq=hi (phrase OR term)
+Q15 *   498.8ms   450.3ms   0.90x   LOSS    516.1ms   395.0ms   0.77x   LOSS  task=count filter=phrase,and freq=mid (phrase AND term)
+Q16 *    97.2ms   306.9ms   3.16x    WIN     45.9ms   128.0ms   2.79x    WIN  task=count filter=regexp freq=hi (charg.*)
+Q17 *   140.1ms   224.1ms   1.60x    WIN     82.6ms   129.8ms   1.57x    WIN  task=count filter=regexp freq=hi (ord.*)
+Q18     131.9ms   224.1ms   1.70x    WIN     82.4ms   153.0ms   1.86x    WIN  task=count filter=regexp freq=mid (conn.*)
+Q19 *   186.5ms   565.3ms   3.03x    WIN     52.1ms   369.3ms   7.09x    WIN  task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)
+Q20 *   102.2ms   423.8ms   4.15x    WIN     95.8ms   144.2ms   1.51x    WIN  task=count filter=prefix freq=mid (conn)
+Q21      44.7ms   204.3ms   4.57x    WIN     52.2ms   121.0ms   2.32x    WIN  task=count filter=prefix freq=hi (charg)
+Q25     101.2ms   230.2ms   2.27x    WIN     91.1ms   139.6ms   1.53x    WIN  task=count filter=like freq=mid (prefix wildcard conn%)
+Q26     386.3ms  3450.6ms   8.93x    WIN    213.3ms  3390.2ms  15.89x    WIN  task=count filter=like freq=hi (suffix wildcard %tion)
+Q27 *   410.3ms  3370.7ms   8.21x    WIN    218.0ms  3177.6ms  14.58x    WIN  task=count filter=like freq=mid (middle wildcard %nnec%)
+Q28 *   110.2ms   295.1ms   2.68x    WIN    252.0ms   285.6ms   1.13x    WIN  task=count filter=and,negation freq=hi (error but NOT cache)
+Q29      97.2ms   205.9ms   2.12x    WIN    265.0ms   317.4ms   1.20x    WIN  task=count filter=or,negation freq=hi (error/failed, excluding charge)
+Q30       0.7ms   210.9ms 317.30x    WIN      0.3ms   118.7ms 410.16x    WIN  task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)
+Q31      66.8ms   356.6ms   5.34x    WIN     66.2ms   136.9ms   2.07x    WIN  task=count filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)
+Q32     121.4ms   232.2ms   1.91x    WIN     88.4ms   141.8ms   1.60x    WIN  task=count filter=or,window freq=mid (8-token OR within a BETWEEN 6h window)
+Q54      79.8ms   369.0ms   4.62x    WIN     73.9ms   174.2ms   2.36x    WIN  task=group_by filter=or freq=hi (key=SeverityText, ordered)
+Q55      57.6ms   307.3ms   5.34x    WIN     57.7ms   137.5ms   2.39x    WIN  task=group_by filter=term freq=hi (key=SeverityText, ordered)
+Q56 *   149.3ms   265.0ms   1.78x    WIN    279.2ms   149.8ms   0.54x   LOSS  task=group_by filter=and freq=hi (key=SeverityText, NO order by)
+Q57     157.3ms   223.1ms   1.42x    WIN     68.6ms   208.9ms   3.04x    WIN  task=group_by filter=or freq=hi (key=ScopeName, top 20 ordered)
+Q58     130.2ms   388.7ms   2.98x    WIN     83.8ms   156.2ms   1.87x    WIN  task=group_by filter=regexp freq=hi (key=ScopeName)
+Q60     101.5ms   231.0ms   2.28x    WIN     83.5ms   141.1ms   1.69x    WIN  task=group_by filter=or freq=hi (key=ScopeName, NO order by)
+Q61      72.8ms  1426.8ms  19.60x    WIN     44.4ms  1277.5ms  28.77x    WIN  task=group_by filter=term freq=hi (key=minute)
+Q62     139.9ms  1334.6ms   9.54x    WIN    273.9ms  1279.7ms   4.67x    WIN  task=group_by filter=and freq=hi (key=minute)
+Q63     650.8ms  1512.6ms   2.32x    WIN    594.2ms  1452.6ms   2.44x    WIN  task=group_by filter=phrase freq=mid (key=minute)
+Q64     105.8ms  1424.9ms  13.47x    WIN    272.4ms  1391.6ms   5.11x    WIN  task=group_by filter=or freq=hi (key=minute)
+Q65      42.8ms  1396.7ms  32.62x    WIN     50.8ms  1280.8ms  25.20x    WIN  task=group_by filter=term freq=hi (key=minute, NO order by)
+Q66      63.5ms   408.2ms   6.43x    WIN     64.3ms   187.7ms   2.92x    WIN  task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)
+Q67      86.1ms   273.7ms   3.18x    WIN     68.8ms   193.2ms   2.81x    WIN  task=group_by filter=or freq=hi (two keys: SeverityText, ScopeName)
+Q68     152.7ms  1616.0ms  10.58x    WIN     60.5ms  1381.9ms  22.85x    WIN  task=recent filter=and,window freq=hi (recent failed-order logs from checkout)
+Q69     148.1ms  1496.0ms  10.10x    WIN     73.0ms  1411.7ms  19.33x    WIN  task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)
+Q70     204.2ms  1472.6ms   7.21x    WIN    206.8ms  1368.7ms   6.62x    WIN  task=recent filter=term,window freq=hi (recent error logs in a 6h window)
+Q71     210.9ms  1568.4ms   7.44x    WIN    155.5ms  1500.6ms   9.65x    WIN  task=recent filter=phrase,window freq=mid (recent 'failed to place order')
+Q72     115.0ms  1462.4ms  12.71x    WIN     63.9ms  1377.7ms  21.55x    WIN  task=recent filter=and,window freq=hi (recent payment charges)
+Q73      68.9ms  1399.8ms  20.30x    WIN     62.3ms  1304.4ms  20.92x    WIN  task=recent filter=window (pure time-series tail: recent cart logs, no text search)
+Q74     199.6ms  1421.3ms   7.12x    WIN    153.2ms  1370.1ms   8.94x    WIN  task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)
+Q75 *   486.3ms  1417.2ms   2.91x    WIN    465.8ms  1355.1ms   2.91x    WIN  task=recent filter=or,window freq=mid (recent connection/request/conversion logs)
+Q76     148.3ms   431.4ms   2.91x    WIN     61.3ms   210.4ms   3.43x    WIN  task=recent filter=and,window freq=hi (checkout failed&order, NO order by)
+Q77     122.6ms   419.8ms   3.43x    WIN     59.1ms   368.4ms   6.23x    WIN  task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)
+Q78      57.4ms   299.2ms   5.21x    WIN     54.4ms   226.6ms   4.16x    WIN  task=recent filter=term,window freq=hi (error 6h, NO order by)
+Q79     239.9ms   492.2ms   2.05x    WIN    137.0ms   410.0ms   2.99x    WIN  task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)
+Q80     124.3ms   359.4ms   2.89x    WIN     50.3ms   161.3ms   3.21x    WIN  task=recent filter=and,window freq=hi (payment charges, NO order by)
+Q81      28.8ms   243.6ms   8.46x    WIN     27.8ms   158.7ms   5.70x    WIN  task=recent filter=window (cart tail, NO order by, no text search)
+Q82     117.0ms   335.4ms   2.87x    WIN     82.7ms   171.9ms   2.08x    WIN  task=recent filter=regexp,window freq=hi (charg.* 6h, NO order by)
+Q83      58.4ms   339.1ms   5.80x    WIN     52.6ms   207.7ms   3.95x    WIN  task=recent filter=or,window freq=mid (connection/request/conversion, NO order by)
+
+Head-to-head vs Datadog BYOC: Cold 54/57 wins (3 losses), Hot 50/57 wins (7 losses)
+Remaining Cold losses vs Datadog BYOC:
+  Q11: Perf8=656.9ms vs DD=544.1ms (1.21x slower)  [task=count filter=phrase freq=mid (phrase, 4 tokens)]
+  Q14: Perf8=640.4ms vs DD=545.1ms (1.17x slower)  [task=count filter=phrase,or freq=hi (phrase OR term)]
+  Q15: Perf8=498.8ms vs DD=450.3ms (1.11x slower)  [task=count filter=phrase,and freq=mid (phrase AND term)]
+Remaining Hot losses vs Datadog BYOC:
+  Q03: Perf8=274.1ms vs DD=117.3ms (2.34x slower)  [task=count filter=and freq=hi (AND, 2 tokens)]
+  Q56: Perf8=279.2ms vs DD=149.8ms (1.86x slower)  [task=group_by filter=and freq=hi (key=SeverityText, NO order by)]
+  Q10: Perf8=352.5ms vs DD=210.1ms (1.68x slower)  [task=count filter=phrase freq=mid (phrase, 2 tokens)]
+  Q05: Perf8=259.3ms vs DD=164.1ms (1.58x slower)  [task=count filter=and freq=lo (AND, 8 tokens)]
+  Q11: Perf8=630.6ms vs DD=425.9ms (1.48x slower)  [task=count filter=phrase freq=mid (phrase, 4 tokens)]
+  Q15: Perf8=516.1ms vs DD=395.0ms (1.31x slower)  [task=count filter=phrase,and freq=mid (phrase AND term)]
+  Q14: Perf8=551.2ms vs DD=464.6ms (1.19x slower)  [task=count filter=phrase,or freq=hi (phrase OR term)]
