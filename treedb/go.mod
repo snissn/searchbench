@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/parquet-go/parquet-go v0.33.0
-	github.com/snissn/gomap v0.6.2-0.20261210052942-336ec5a87de7
+	github.com/snissn/gomap v0.6.2-0.20261211103922-cdebb31af967
 )
 
 require (
